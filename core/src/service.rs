@@ -1,5 +1,8 @@
 use std::future::Future;
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use thiserror::Error;
+use crate::core::Core;
 
 #[derive(Error, Debug)]
 pub enum ServiceError {
@@ -16,7 +19,14 @@ pub enum ServiceError {
     NotRunning(&'static str),
 }
 
-/// The lifecycle trait implemented by all long-running node services (Consensus, P2P, RPC, Mining).
+/// The sync lifecycle trait implemented by node services.
+pub trait Service: Send + Sync + 'static {
+    fn ident(self: Arc<Self>) -> &'static str;
+    fn start(self: Arc<Self>, core: Arc<Core>) -> Vec<JoinHandle<()>>;
+    fn stop(self: Arc<Self>);
+}
+
+/// The lifecycle trait implemented by all long-running async node services.
 pub trait AsyncService: Send + Sync + 'static {
     /// Human-readable identifier for logging and metrics.
     fn ident(&self) -> &'static str;

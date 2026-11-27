@@ -25,7 +25,8 @@ pub fn hash_merkle_branch(left: &Hash, right: &Hash) -> Hash {
 /// If `leaves` is empty, returns `Hash([0u8; 32])`.
 /// If `leaves` has 1 item, returns that item directly.
 /// If `leaves` has odd count at any level, duplicates the last element.
-pub fn calc_merkle_root(leaves: &[Hash]) -> Hash {
+pub fn calc_merkle_root<T: std::borrow::Borrow<Hash>, I: IntoIterator<Item = T>>(leaves: I) -> Hash {
+    let leaves: Vec<Hash> = leaves.into_iter().map(|h| *h.borrow()).collect();
     if leaves.is_empty() {
         return Hash::from_bytes([0u8; 32]);
     }
@@ -33,7 +34,7 @@ pub fn calc_merkle_root(leaves: &[Hash]) -> Hash {
         return leaves[0];
     }
 
-    let mut current_level = leaves.to_vec();
+    let mut current_level = leaves;
 
     while current_level.len() > 1 {
         // If odd, duplicate the last element

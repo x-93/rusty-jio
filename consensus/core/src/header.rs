@@ -28,6 +28,21 @@ pub struct Header {
     pub pruning_point: Hash,
 }
 
+impl jio_pow::HeaderLike for Header {
+    fn hash(&self) -> Hash {
+        self.hash
+    }
+    fn timestamp(&self) -> u64 {
+        self.timestamp
+    }
+    fn bits(&self) -> u32 {
+        self.bits
+    }
+    fn nonce(&self) -> u64 {
+        self.nonce
+    }
+}
+
 impl Header {
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]

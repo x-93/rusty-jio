@@ -1,72 +1,146 @@
-use super::errors::{TxValidationError, TxValidationResult};
-use consensus_core::errors::tx::TxRuleError;
-use consensus_core::mass::TxMassCalculator;
-use consensus_core::tx::Transaction;
+use crate::constants::{MAX_SOMPI, TX_VERSION};
+use jio_consensus_core::tx::Transaction;
 use std::collections::HashSet;
 
-pub const DEFAULT_MAX_COINBASE_PAYLOAD_SIZE: usize = 150;
+use super::{
+    errors::{TxResult, TxRuleError},
+    TransactionValidator,
+};
 
-/// Validates a single transaction strictly in isolation without requiring access
-/// to the UTXO set, DAG relations, or database state.
-pub fn validate_tx_in_isolation(
-    tx: &Transaction,
-    mass_calculator: &TxMassCalculator,
-    max_tx_mass: u64,
-    max_coinbase_payload_size: usize,
-) -> TxValidationResult<()> {
-    if tx.is_coinbase() {
-        // 1. Coinbase transactions must have zero inputs
+impl TransactionValidator {
+    pub fn validate_tx_in_isolation(&self, tx: &Transaction) -> TxResult<()> {
+        self.check_transaction_inputs_in_isolation(tx)?;
+        self.check_transaction_outputs_in_isolation(tx)?;
+        self.check_coinbase_in_isolation(tx)?;
+
+        check_transaction_output_value_ranges(tx)?;
+        check_duplicate_transaction_inputs(tx)?;
+        check_gas(tx)?;
+        check_transaction_payload(tx)?;
+        check_transaction_version(tx)
+    }
+
+    fn check_transaction_inputs_in_isolation(&self, tx: &Transaction) -> TxResult<()> {
+        self.check_transaction_inputs_count(tx)?;
+        self.check_transaction_signature_scripts(tx)
+    }
+
+    fn check_transaction_outputs_in_isolation(&self, tx: &Transaction) -> TxResult<()> {
+        self.check_transaction_outputs_count(tx)?;
+        self.check_transaction_script_public_keys(tx)
+    }
+
+    fn check_coinbase_in_isolation(&self, tx: &jio_consensus_core::tx::Transaction) -> TxResult<()> {
+        if !tx.is_coinbase() {
+            return Ok(());
+        }
         if !tx.inputs.is_empty() {
-            return Err(TxValidationError::CoinbaseWithInputs);
+            return Err(TxRuleError::CoinbaseHasInputs(tx.inputs.len()));
         }
-
-        // 2. Coinbase payload size bound
-        if tx.payload.len() > max_coinbase_payload_size {
-            return Err(TxValidationError::CoinbasePayloadTooLarge(
-                tx.payload.len(),
-                max_coinbase_payload_size,
-            ));
+        let outputs_limit = self.ghostdag_k as u64 + 2;
+        if tx.outputs.len() as u64 > outputs_limit {
+            return Err(TxRuleError::CoinbaseTooManyOutputs(tx.outputs.len(), outputs_limit));
         }
-
-        // 3. Coinbase must produce at least one output (miner reward)
-        if tx.outputs.is_empty() {
-            return Err(TxValidationError::NoOutputs);
-        }
-    } else {
-        // 1. Non-coinbase transaction must have at least one input
-        if tx.inputs.is_empty() {
-            return Err(TxValidationError::NoInputs);
-        }
-
-        // 2. Non-coinbase transaction must have at least one output
-        if tx.outputs.is_empty() {
-            return Err(TxValidationError::NoOutputs);
-        }
-
-        // 3. Reject duplicate inputs within the same transaction
-        let mut spent_outpoints = HashSet::with_capacity(tx.inputs.len());
-        for input in &tx.inputs {
-            if !spent_outpoints.insert(input.previous_outpoint) {
-                return Err(TxValidationError::DuplicateInput(input.previous_outpoint));
+        for (i, output) in tx.outputs.iter().enumerate() {
+            if output.script_public_key.script().len() > self.coinbase_payload_script_public_key_max_len as usize {
+                return Err(TxRuleError::CoinbaseScriptPublicKeyTooLong(i));
             }
         }
+        Ok(())
     }
 
-    // 4. Validate output amounts: ensure no overflow and valid range
-    let mut total_output_value: u64 = 0;
-    for output in &tx.outputs {
-        total_output_value = total_output_value
-            .checked_add(output.value)
-            .ok_or(TxValidationError::OutputValueOverflow)?;
+    fn check_transaction_outputs_count(&self, tx: &Transaction) -> TxResult<()> {
+        if tx.outputs.len() > self.max_tx_outputs {
+            return Err(TxRuleError::TooManyOutputs(tx.inputs.len(), self.max_tx_inputs));
+        }
+
+        Ok(())
     }
 
-    // 5. Mass check against maximum allowed transaction mass
-    let tx_mass = mass_calculator.calc_tx_mass(tx);
-    if tx_mass > max_tx_mass {
-        return Err(TxValidationError::Rule(TxRuleError::ExceedsMassLimit(
-            tx_mass,
-            max_tx_mass,
-        )));
+    fn check_transaction_inputs_count(&self, tx: &Transaction) -> TxResult<()> {
+        if !tx.is_coinbase() && tx.inputs.is_empty() {
+            return Err(TxRuleError::NoTxInputs);
+        }
+
+        if tx.inputs.len() > self.max_tx_inputs {
+            return Err(TxRuleError::TooManyInputs(tx.inputs.len(), self.max_tx_inputs));
+        }
+
+        Ok(())
+    }
+
+    // The main purpose of this check is to avoid overflows when calculating transaction mass later.
+    fn check_transaction_signature_scripts(&self, tx: &Transaction) -> TxResult<()> {
+        if let Some(i) = tx.inputs.iter().position(|input| input.signature_script.len() > self.max_signature_script_len) {
+            return Err(TxRuleError::TooBigSignatureScript(i, self.max_signature_script_len));
+        }
+
+        Ok(())
+    }
+
+    // The main purpose of this check is to avoid overflows when calculating transaction mass later.
+    fn check_transaction_script_public_keys(&self, tx: &Transaction) -> TxResult<()> {
+        if let Some(i) = tx.outputs.iter().position(|input| input.script_public_key.script().len() > self.max_script_public_key_len) {
+            return Err(TxRuleError::TooBigScriptPublicKey(i, self.max_script_public_key_len));
+        }
+
+        Ok(())
+    }
+}
+
+fn check_duplicate_transaction_inputs(tx: &Transaction) -> TxResult<()> {
+    let mut existing = HashSet::new();
+    for input in &tx.inputs {
+        if !existing.insert(input.previous_outpoint) {
+            return Err(TxRuleError::TxDuplicateInputs);
+        }
+    }
+    Ok(())
+}
+
+fn check_gas(tx: &Transaction) -> TxResult<()> {
+    // This should be revised if subnetworks are activated (along with other validations that weren't copied from jiopad)
+    if tx.gas > 0 {
+        return Err(TxRuleError::TxHasGas);
+    }
+    Ok(())
+}
+
+fn check_transaction_payload(tx: &Transaction) -> TxResult<()> {
+    // This should be revised if subnetworks are activated (along with other validations that weren't copied from jiopad)
+    if !tx.is_coinbase() && !tx.payload.is_empty() {
+        return Err(TxRuleError::NonCoinbaseTxHasPayload);
+    }
+    Ok(())
+}
+
+fn check_transaction_version(tx: &Transaction) -> TxResult<()> {
+    if tx.version != TX_VERSION {
+        return Err(TxRuleError::UnknownTxVersion(tx.version));
+    }
+    Ok(())
+}
+
+fn check_transaction_output_value_ranges(tx: &Transaction) -> TxResult<()> {
+    let mut total: u64 = 0;
+    for (i, output) in tx.outputs.iter().enumerate() {
+        if output.value == 0 {
+            return Err(TxRuleError::TxOutZero(i));
+        }
+
+        if output.value > MAX_SOMPI {
+            return Err(TxRuleError::TxOutTooHigh(i));
+        }
+
+        if let Some(new_total) = total.checked_add(output.value) {
+            total = new_total
+        } else {
+            return Err(TxRuleError::OutputsValueOverflow);
+        }
+
+        if total > MAX_SOMPI {
+            return Err(TxRuleError::TotalTxOutTooHigh);
+        }
     }
 
     Ok(())
@@ -74,126 +148,152 @@ pub fn validate_tx_in_isolation(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use consensus_core::subnets::SubnetworkId;
-    use consensus_core::tx::{
-        ScriptPublicKey, TransactionInput, TransactionOutpoint, TransactionOutput,
+    use jio_consensus_core::{
+        subnets::{SUBNETWORK_ID_COINBASE, SUBNETWORK_ID_NATIVE},
+        tx::{scriptvec, ScriptPublicKey, Transaction, TransactionId, TransactionInput, TransactionOutpoint, TransactionOutput},
     };
-    use jio_hashes::Hash;
+    use jio_core::assert_match;
+
+    use crate::{
+        constants::TX_VERSION,
+        params::MAINNET_PARAMS,
+        processes::transaction_validator::{errors::TxRuleError, TransactionValidator},
+    };
 
     #[test]
-    fn test_isolated_validation_standard_tx() {
-        let mass_calc = TxMassCalculator::new(1, 10, 1000);
-        let outpoint = TransactionOutpoint::new(Hash::from_le_u64([1, 0, 0, 0]), 0);
-        let input = TransactionInput::new(outpoint, vec![0x01; 64], 0, 1);
-        let output =
-            TransactionOutput::new(100_000, ScriptPublicKey::new(0, vec![0xaa; 32].into()));
+    fn validate_tx_in_isolation_test() {
+        let mut params = MAINNET_PARAMS.clone();
+        params.max_tx_inputs = 10;
+        params.max_tx_outputs = 15;
+        let tv = TransactionValidator::new(
+            params.max_tx_inputs,
+            params.max_tx_outputs,
+            params.max_signature_script_len,
+            params.max_script_public_key_len,
+            params.ghostdag_k,
+            params.coinbase_payload_script_public_key_max_len,
+            params.coinbase_maturity,
+        );
 
-        let tx = Transaction::new(
-            1,
-            vec![input],
-            vec![output],
+        let valid_cb = Transaction::new(
             0,
-            SubnetworkId::default(),
+            vec![],
+            vec![TransactionOutput {
+                value: 0x12a05f200,
+                script_public_key: ScriptPublicKey::new(
+                    0,
+                    scriptvec!(
+                        0xa9, 0x14, 0xda, 0x17, 0x45, 0xe9, 0xb5, 0x49, 0xbd, 0x0b, 0xfa, 0x1a, 0x56, 0x99, 0x71, 0xc7, 0x7e, 0xba,
+                        0x30, 0xcd, 0x5a, 0x4b, 0x87
+                    ),
+                ),
+            }],
+            0,
+            SUBNETWORK_ID_COINBASE,
+            0,
+            vec![9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+
+        tv.validate_tx_in_isolation(&valid_cb).unwrap();
+
+        let valid_tx = Transaction::new(
+            0,
+            vec![TransactionInput {
+                previous_outpoint: TransactionOutpoint {
+                    transaction_id: TransactionId::from_slice(&[
+                        0x03, 0x2e, 0x38, 0xe9, 0xc0, 0xa8, 0x4c, 0x60, 0x46, 0xd6, 0x87, 0xd1, 0x05, 0x56, 0xdc, 0xac, 0xc4, 0x1d,
+                        0x27, 0x5e, 0xc5, 0x5f, 0xc0, 0x07, 0x79, 0xac, 0x88, 0xfd, 0xf3, 0x57, 0xa1, 0x87,
+                    ]),
+                    index: 0,
+                },
+                signature_script: vec![
+                    0x49, // OP_DATA_73
+                    0x30, 0x46, 0x02, 0x21, 0x00, 0xc3, 0x52, 0xd3, 0xdd, 0x99, 0x3a, 0x98, 0x1b, 0xeb, 0xa4, 0xa6, 0x3a, 0xd1, 0x5c,
+                    0x20, 0x92, 0x75, 0xca, 0x94, 0x70, 0xab, 0xfc, 0xd5, 0x7d, 0xa9, 0x3b, 0x58, 0xe4, 0xeb, 0x5d, 0xce, 0x82, 0x02,
+                    0x21, 0x00, 0x84, 0x07, 0x92, 0xbc, 0x1f, 0x45, 0x60, 0x62, 0x81, 0x9f, 0x15, 0xd3, 0x3e, 0xe7, 0x05, 0x5c, 0xf7,
+                    0xb5, 0xee, 0x1a, 0xf1, 0xeb, 0xcc, 0x60, 0x28, 0xd9, 0xcd, 0xb1, 0xc3, 0xaf, 0x77, 0x48,
+                    0x01, // 73-byte signature
+                    0x41, // OP_DATA_65
+                    0x04, 0xf4, 0x6d, 0xb5, 0xe9, 0xd6, 0x1a, 0x9d, 0xc2, 0x7b, 0x8d, 0x64, 0xad, 0x23, 0xe7, 0x38, 0x3a, 0x4e, 0x6c,
+                    0xa1, 0x64, 0x59, 0x3c, 0x25, 0x27, 0xc0, 0x38, 0xc0, 0x85, 0x7e, 0xb6, 0x7e, 0xe8, 0xe8, 0x25, 0xdc, 0xa6, 0x50,
+                    0x46, 0xb8, 0x2c, 0x93, 0x31, 0x58, 0x6c, 0x82, 0xe0, 0xfd, 0x1f, 0x63, 0x3f, 0x25, 0xf8, 0x7c, 0x16, 0x1b, 0xc6,
+                    0xf8, 0xa6, 0x30, 0x12, 0x1d, 0xf2, 0xb3, 0xd3, // 65-byte pubkey
+                ],
+                sequence: u64::MAX,
+                sig_op_count: 0,
+            }],
+            vec![
+                TransactionOutput {
+                    value: 0x2123e300,
+                    script_public_key: ScriptPublicKey::new(
+                        0,
+                        scriptvec!(
+                            0x76, // OP_DUP
+                            0xa9, // OP_HASH160
+                            0x14, // OP_DATA_20
+                            0xc3, 0x98, 0xef, 0xa9, 0xc3, 0x92, 0xba, 0x60, 0x13, 0xc5, 0xe0, 0x4e, 0xe7, 0x29, 0x75, 0x5e, 0xf7,
+                            0xf5, 0x8b, 0x32, 0x88, // OP_EQUALVERIFY
+                            0xac  // OP_CHECKSIG
+                        ),
+                    ),
+                },
+                TransactionOutput {
+                    value: 0x108e20f00,
+                    script_public_key: ScriptPublicKey::new(
+                        0,
+                        scriptvec!(
+                            0x76, // OP_DUP
+                            0xa9, // OP_HASH160
+                            0x14, // OP_DATA_20
+                            0x94, 0x8c, 0x76, 0x5a, 0x69, 0x14, 0xd4, 0x3f, 0x2a, 0x7a, 0xc1, 0x77, 0xda, 0x2c, 0x2f, 0x6b, 0x52,
+                            0xde, 0x3d, 0x7c, 0x88, // OP_EQUALVERIFY
+                            0xac  // OP_CHECKSIG
+                        ),
+                    ),
+                },
+            ],
+            0,
+            SUBNETWORK_ID_NATIVE,
             0,
             vec![],
         );
 
-        assert!(validate_tx_in_isolation(&tx, &mass_calc, 100_000, 150).is_ok());
-    }
+        tv.validate_tx_in_isolation(&valid_tx).unwrap();
 
-    #[test]
-    fn test_isolated_validation_rejects_empty_inputs_outputs() {
-        let mass_calc = TxMassCalculator::new(1, 10, 1000);
+        let mut tx = valid_tx.clone();
+        tx.inputs = vec![];
+        assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::NoTxInputs));
 
-        // No inputs
-        let tx_no_inputs = Transaction::new(
-            1,
-            vec![],
-            vec![TransactionOutput::new(100, ScriptPublicKey::default())],
-            0,
-            SubnetworkId::default(),
-            0,
-            vec![],
-        );
-        assert_eq!(
-            validate_tx_in_isolation(&tx_no_inputs, &mass_calc, 100_000, 150),
-            Err(TxValidationError::NoInputs)
-        );
+        let mut tx = valid_tx.clone();
+        tx.inputs = (0..params.max_tx_inputs + 1).map(|_| valid_tx.inputs[0].clone()).collect();
+        assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::TooManyInputs(_, _)));
 
-        // No outputs
-        let outpoint = TransactionOutpoint::new(Hash::from_le_u64([1, 0, 0, 0]), 0);
-        let input = TransactionInput::new(outpoint, vec![], 0, 1);
-        let tx_no_outputs = Transaction::new(
-            1,
-            vec![input],
-            vec![],
-            0,
-            SubnetworkId::default(),
-            0,
-            vec![],
-        );
-        assert_eq!(
-            validate_tx_in_isolation(&tx_no_outputs, &mass_calc, 100_000, 150),
-            Err(TxValidationError::NoOutputs)
-        );
-    }
+        let mut tx = valid_tx.clone();
+        tx.inputs[0].signature_script = vec![0; params.max_signature_script_len + 1];
+        assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::TooBigSignatureScript(_, _)));
 
-    #[test]
-    fn test_isolated_validation_duplicate_inputs() {
-        let mass_calc = TxMassCalculator::new(1, 10, 1000);
-        let outpoint = TransactionOutpoint::new(Hash::from_le_u64([1, 0, 0, 0]), 0);
-        let input1 = TransactionInput::new(outpoint, vec![], 0, 1);
-        let input2 = TransactionInput::new(outpoint, vec![], 0, 1);
+        let mut tx = valid_tx.clone();
+        tx.outputs = (0..params.max_tx_outputs + 1).map(|_| valid_tx.outputs[0].clone()).collect();
+        assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::TooManyOutputs(_, _)));
 
-        let tx = Transaction::new(
-            1,
-            vec![input1, input2],
-            vec![TransactionOutput::new(100, ScriptPublicKey::default())],
-            0,
-            SubnetworkId::default(),
-            0,
-            vec![],
-        );
+        let mut tx = valid_tx.clone();
+        tx.outputs[0].script_public_key = ScriptPublicKey::new(0, scriptvec![0u8; params.max_script_public_key_len + 1]);
+        assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::TooBigScriptPublicKey(_, _)));
 
-        assert_eq!(
-            validate_tx_in_isolation(&tx, &mass_calc, 100_000, 150),
-            Err(TxValidationError::DuplicateInput(outpoint))
-        );
-    }
+        let mut tx = valid_tx.clone();
+        tx.inputs.push(tx.inputs[0].clone());
+        assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::TxDuplicateInputs));
 
-    #[test]
-    fn test_isolated_validation_coinbase() {
-        let mass_calc = TxMassCalculator::new(1, 10, 1000);
-        let output =
-            TransactionOutput::new(500_000_000, ScriptPublicKey::new(0, vec![0xbb; 32].into()));
+        let mut tx = valid_tx.clone();
+        tx.gas = 1;
+        assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::TxHasGas));
 
-        // Valid coinbase
-        let coinbase_tx = Transaction::new(
-            1,
-            vec![],
-            vec![output.clone()],
-            0,
-            SubnetworkId::COINBASE,
-            0,
-            vec![0x01, 0x02],
-        );
-        assert!(validate_tx_in_isolation(&coinbase_tx, &mass_calc, 100_000, 150).is_ok());
+        let mut tx = valid_tx.clone();
+        tx.payload = vec![0];
+        assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::NonCoinbaseTxHasPayload));
 
-        // Coinbase with input -> rejected
-        let outpoint = TransactionOutpoint::new(Hash::from_le_u64([1, 0, 0, 0]), 0);
-        let bad_coinbase = Transaction::new(
-            1,
-            vec![TransactionInput::new(outpoint, vec![], 0, 1)],
-            vec![output],
-            0,
-            SubnetworkId::COINBASE,
-            0,
-            vec![],
-        );
-        assert_eq!(
-            validate_tx_in_isolation(&bad_coinbase, &mass_calc, 100_000, 150),
-            Err(TxValidationError::CoinbaseWithInputs)
-        );
+        let mut tx = valid_tx;
+        tx.version = TX_VERSION + 1;
+        assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::UnknownTxVersion(_)));
     }
 }

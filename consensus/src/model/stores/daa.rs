@@ -1,53 +1,60 @@
-use jio_database::prelude::{CachedDbAccess, DB, DatabaseStorePrefixes, DbWriter, StoreResult};
-use jio_hashes::Hash;
 use std::sync::Arc;
 
-pub const DAA_PREFIX: &[u8] = DatabaseStorePrefixes::DaaScore.as_ref();
+use jio_consensus_core::{BlockHashSet, BlockHasher};
+use jio_database::prelude::StoreError;
+use jio_database::prelude::DB;
+use jio_database::prelude::{BatchDbWriter, CachedDbAccess, DirectDbWriter};
+use jio_hashes::Hash;
+use rocksdb::WriteBatch;
 
 pub trait DaaStoreReader {
-    fn has(&self, hash: Hash) -> bool;
-    fn get_daa_score(&self, hash: Hash) -> StoreResult<u64>;
+    fn get_mergeset_non_daa(&self, hash: Hash) -> Result<Arc<BlockHashSet>, StoreError>;
 }
 
 pub trait DaaStore: DaaStoreReader {
-    fn set_daa_score(
-        &self,
-        writer: &mut impl DbWriter,
-        hash: Hash,
-        daa_score: u64,
-    ) -> StoreResult<()>;
+    // This is append only
+    fn insert(&self, hash: Hash, mergeset_non_daa: Arc<BlockHashSet>) -> Result<(), StoreError>;
 }
 
+const STORE_PREFIX: &[u8] = b"mergeset_non_daa";
+
+/// A DB + cache implementation of `DaaStore` trait, with concurrency support.
 #[derive(Clone)]
 pub struct DbDaaStore {
-    raw_access: CachedDbAccess<Hash, u64>,
+    db: Arc<DB>,
+    access: CachedDbAccess<Hash, Arc<BlockHashSet>, BlockHasher>,
 }
 
 impl DbDaaStore {
     pub fn new(db: Arc<DB>, cache_size: u64) -> Self {
-        Self {
-            raw_access: CachedDbAccess::new(db, cache_size, DAA_PREFIX),
+        Self { db: Arc::clone(&db), access: CachedDbAccess::new(db, cache_size, STORE_PREFIX.to_vec()) }
+    }
+
+    pub fn clone_with_new_cache(&self, cache_size: u64) -> Self {
+        Self::new(Arc::clone(&self.db), cache_size)
+    }
+
+    pub fn insert_batch(&self, batch: &mut WriteBatch, hash: Hash, mergeset_non_daa: Arc<BlockHashSet>) -> Result<(), StoreError> {
+        if self.access.has(hash)? {
+            return Err(StoreError::KeyAlreadyExists(hash.to_string()));
         }
+        self.access.write(BatchDbWriter::new(batch), hash, mergeset_non_daa)?;
+        Ok(())
     }
 }
 
 impl DaaStoreReader for DbDaaStore {
-    fn has(&self, hash: Hash) -> bool {
-        self.raw_access.has(&hash).unwrap_or(false)
-    }
-
-    fn get_daa_score(&self, hash: Hash) -> StoreResult<u64> {
-        self.raw_access.get(&hash)
+    fn get_mergeset_non_daa(&self, hash: Hash) -> Result<Arc<BlockHashSet>, StoreError> {
+        self.access.read(hash)
     }
 }
 
 impl DaaStore for DbDaaStore {
-    fn set_daa_score(
-        &self,
-        writer: &mut impl DbWriter,
-        hash: Hash,
-        daa_score: u64,
-    ) -> StoreResult<()> {
-        self.raw_access.set(writer, hash, daa_score)
+    fn insert(&self, hash: Hash, mergeset_non_daa: Arc<BlockHashSet>) -> Result<(), StoreError> {
+        if self.access.has(hash)? {
+            return Err(StoreError::KeyAlreadyExists(hash.to_string()));
+        }
+        self.access.write(DirectDbWriter::new(&self.db), hash, mergeset_non_daa)?;
+        Ok(())
     }
 }

@@ -1,7 +1,31 @@
-use crate::tx::Transaction;
+use crate::tx::{MutableTransaction, Transaction};
 use borsh::{BorshDeserialize, BorshSerialize};
 use jio_hashes::{Hash, HasherBase, TransactionSigningHash, TransactionSigningHashECDSA};
+use secp256k1::{Keypair, Message, Secp256k1};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+pub fn sign(mut mutable_tx: MutableTransaction, private_key: [u8; 32]) -> MutableTransaction {
+    let secp = Secp256k1::new();
+    let keypair = Keypair::from_seckey_slice(&secp, &private_key).expect("Valid private key");
+    let tx = Arc::make_mut(&mut mutable_tx.tx);
+
+    for i in 0..tx.inputs.len() {
+        let sig_hash = calc_schnorr_signature_hash(tx, i, SigHashType::ALL);
+        let msg = Message::from_digest(sig_hash.as_bytes());
+        let sig = secp.sign_schnorr(&msg, &keypair);
+
+        let mut sig_script = Vec::with_capacity(66);
+        sig_script.push(0x41);
+        sig_script.extend_from_slice(sig.as_ref());
+        sig_script.push(SigHashType::ALL.to_bits());
+
+        tx.inputs[i].signature_script = sig_script;
+        tx.inputs[i].sig_op_count = 1;
+    }
+
+    mutable_tx
+}
 
 #[derive(
     Clone,

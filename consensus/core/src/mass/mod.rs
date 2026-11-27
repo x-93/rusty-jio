@@ -4,6 +4,18 @@ pub const MASS_PER_TX_BYTE: u64 = 1;
 pub const MASS_PER_SCRIPT_PUB_KEY_BYTE: u64 = 10;
 pub const MASS_PER_SIG_OP: u64 = 1000;
 
+pub fn transaction_estimated_serialized_size(tx: &Transaction) -> u64 {
+    let mut size: u64 = 0;
+    size += 2 + 8 + 20 + 8 + 8 + tx.payload.len() as u64;
+    for input in &tx.inputs {
+        size += 36 + 8 + 1 + 8 + input.signature_script.len() as u64;
+    }
+    for output in &tx.outputs {
+        size += 8 + 2 + 8 + output.script_public_key.script.len() as u64;
+    }
+    size
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TxMassCalculator {
     mass_per_tx_byte: u64,

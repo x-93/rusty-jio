@@ -1,14 +1,10 @@
-use std::{
-    fmt::{Debug, Display},
-    str,
-};
+use crate::registry::{DatabaseStorePrefixes, SEPARATOR};
+use smallvec::SmallVec;
+use std::fmt::{Debug, Display};
 
-pub const SEP: u8 = b'/';
-pub const SEP_SIZE: usize = 1;
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone)]
 pub struct DbKey {
-    path: Vec<u8>,
+    path: SmallVec<[u8; 36]>, // Optimized for the common case of { prefix byte || HASH (32 bytes) }
     prefix_len: usize,
 }
 
@@ -17,28 +13,39 @@ impl DbKey {
     where
         TKey: Clone + AsRef<[u8]>,
     {
-        Self {
-            path: prefix
-                .iter()
-                .chain(std::iter::once(&SEP))
-                .chain(key.as_ref().iter())
-                .copied()
-                .collect(),
-            prefix_len: prefix.len() + SEP_SIZE, // Include `SEP` as part of the prefix
-        }
+        Self { path: prefix.iter().chain(key.as_ref().iter()).copied().collect(), prefix_len: prefix.len() }
+    }
+
+    pub fn new_with_bucket<TKey, TBucket>(prefix: &[u8], bucket: TBucket, key: TKey) -> Self
+    where
+        TKey: Clone + AsRef<[u8]>,
+        TBucket: Copy + AsRef<[u8]>,
+    {
+        let mut db_key = Self::prefix_only(prefix);
+        db_key.add_bucket(bucket);
+        db_key.add_key(key);
+        db_key
     }
 
     pub fn prefix_only(prefix: &[u8]) -> Self {
         Self::new(prefix, [])
     }
 
-    /// Add a bucket to the DbKey; this expands the prefix length.
+    /// add a bucket to the DBkey, this adds to the prefix length
     pub fn add_bucket<TBucket>(&mut self, bucket: TBucket)
     where
         TBucket: Copy + AsRef<[u8]>,
     {
-        self.path.extend(bucket.as_ref().iter());
+        self.path.extend(bucket.as_ref().iter().copied());
         self.prefix_len += bucket.as_ref().len();
+    }
+
+    pub fn add_key<TKey>(&mut self, key: TKey)
+    where
+        TKey: Clone + AsRef<[u8]>,
+    {
+        self.path.extend(key.as_ref().iter().copied());
+        self.prefix_len += key.as_ref().len();
     }
 
     pub fn prefix_len(&self) -> usize {
@@ -54,46 +61,80 @@ impl AsRef<[u8]> for DbKey {
 
 impl Display for DbKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (prefix, key) = self.path.split_at(self.prefix_len);
-        // We expect the prefix to be human readable
-        if let Ok(s) = str::from_utf8(prefix) {
-            f.write_str(s)?;
-        } else {
-            // Otherwise fallback to hex encoding
-            let mut hex = vec![0u8; (prefix.len() - SEP_SIZE) * 2];
-            faster_hex::hex_encode(&prefix[..prefix.len() - SEP_SIZE], &mut hex)
-                .map_err(|_| std::fmt::Error)?;
-            let hex_str = str::from_utf8(&hex).map_err(|_| std::fmt::Error)?;
-            f.write_str(hex_str)?;
-            f.write_str("/")?;
+        use DatabaseStorePrefixes::*;
+        let mut pos = 0;
+
+        if self.prefix_len > 0 {
+            if let Ok(prefix) = DatabaseStorePrefixes::try_from(self.path[0]) {
+                prefix.fmt(f)?;
+                f.write_str("/")?;
+                pos += 1;
+                if self.prefix_len > 1 {
+                    match prefix {
+                        Ghostdag
+                        | GhostdagCompact
+                        | RelationsParents
+                        | RelationsChildren
+                        | Reachability
+                        | ReachabilityTreeChildren
+                        | ReachabilityFutureCoveringSet => {
+                            if self.path[1] != SEPARATOR {
+                                // Expected to be a block level so we display as a number
+                                Display::fmt(&self.path[1], f)?;
+                                f.write_str("/")?;
+                            }
+                            pos += 1;
+                        }
+                        ReachabilityRelations => {
+                            if let Ok(next_prefix) = DatabaseStorePrefixes::try_from(self.path[1]) {
+                                next_prefix.fmt(f)?;
+                                f.write_str("/")?;
+                                pos += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
-        // Key is formatted as hex
-        let mut key_hex = vec![0u8; key.len() * 2];
-        faster_hex::hex_encode(key, &mut key_hex).map_err(|_| std::fmt::Error)?;
-        let key_str = str::from_utf8(&key_hex).map_err(|_| std::fmt::Error)?;
-        f.write_str(key_str)
+
+        // We expect that the key part is usually more readable as hex
+        f.write_str(&faster_hex::hex_string(&self.path[pos..]))
     }
 }
 
 impl Debug for DbKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        Display::fmt(self, f)
+        Display::fmt(&self, f)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jio_hashes::Hash;
+    use jio_hashes::{Hash, HASH_SIZE};
+    use DatabaseStorePrefixes::*;
 
     #[test]
     fn test_key_display() {
-        let key1 = DbKey::new(b"human-readable", Hash::from_bytes([0xaa; 32]));
-        let key2 = DbKey::new(&[0xC0, 0xC1, 0xF5, 0xF6], Hash::from_bytes([0xbb; 32]));
-        let key3 = DbKey::prefix_only(b"direct-prefix");
+        let level = 37;
+        let key1 = DbKey::new(&[ReachabilityRelations.into(), RelationsParents.into()], Hash::from_u64_word(34567890));
+        let key2 = DbKey::new(&[Reachability.into(), Separator.into()], Hash::from_u64_word(345690));
+        let key3 = DbKey::new(&[Reachability.into(), level], Hash::from_u64_word(345690));
+        let key4 = DbKey::new(&[RelationsParents.into(), level], Hash::from_u64_word(345690));
 
-        assert!(key1.to_string().starts_with("human-readable/"));
-        assert!(key2.to_string().starts_with("c0c1f5f6/"));
-        assert_eq!(key3.to_string(), "direct-prefix/");
+        assert!(key1.to_string().starts_with(&format!("{:?}/{:?}/00", ReachabilityRelations, RelationsParents)));
+        assert!(key2.to_string().starts_with(&format!("{:?}/00", Reachability)));
+        assert!(key3.to_string().starts_with(&format!("{:?}/{}/00", Reachability, level)));
+        assert!(key4.to_string().starts_with(&format!("{:?}/{}/00", RelationsParents, level)));
+
+        let key5 = DbKey::new(b"human/readable", Hash::from_bytes([SEPARATOR; HASH_SIZE]));
+        let key6 = DbKey::prefix_only(&[0xC0, 0xC1, 0xF5, 0xF6]);
+        let key7 = DbKey::prefix_only(b"direct-prefix");
+
+        // Make sure display can handle arbitrary strings
+        let _ = key5.to_string();
+        let _ = key6.to_string();
+        let _ = key7.to_string();
     }
 }

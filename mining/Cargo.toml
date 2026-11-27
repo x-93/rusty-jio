@@ -1,0 +1,33 @@
+[package]
+name = "jio-mining"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+include.workspace = true
+
+[dependencies]
+jio-consensus-core.workspace = true
+jio-consensus.workspace = true
+jio-hashes.workspace = true
+jio-pow.workspace = true
+jio-txscript.workspace = true
+jio-utils.workspace = true
+parking_lot.workspace = true
+indexmap.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+log.workspace = true
+smallvec.workspace = true
+tokio = { workspace = true, optional = true }
+futures.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+jio-database.workspace = true
+jio-math.workspace = true
+secp256k1.workspace = true
+rand.workspace = true
+tempfile.workspace = true

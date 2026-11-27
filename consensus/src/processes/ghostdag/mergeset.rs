@@ -1,52 +1,48 @@
+use super::protocol::GhostdagManager;
+use crate::model::stores::ghostdag::GhostdagStoreReader;
 use crate::model::stores::relations::RelationsStoreReader;
-use crate::processes::reachability::ReachabilityService;
+use crate::model::{services::reachability::ReachabilityService, stores::headers::HeaderStoreReader};
+use jio_consensus_core::{BlockHashSet, HashMapCustomHasher};
 use jio_hashes::Hash;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
-/// Calculates the merge set of a new block with the given parents and selected parent:
-/// MergeSet = (Past(parents) \setminus Past(selected_parent)) \cup (parents \setminus {selected_parent})
-pub fn calculate_mergeset(
-    relations: &impl RelationsStoreReader,
-    reachability: &impl ReachabilityService,
-    parents: &[Hash],
-    selected_parent: Hash,
-) -> Vec<Hash> {
-    if parents.is_empty() {
-        return Vec::new();
+impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V: HeaderStoreReader> GhostdagManager<T, S, U, V> {
+    pub fn ordered_mergeset_without_selected_parent(&self, selected_parent: Hash, parents: &[Hash]) -> Vec<Hash> {
+        self.sort_blocks(self.unordered_mergeset_without_selected_parent(selected_parent, parents))
     }
 
-    let mut mergeset = Vec::new();
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
+    pub fn unordered_mergeset_without_selected_parent(&self, selected_parent: Hash, parents: &[Hash]) -> BlockHashSet {
+        let mut queue: VecDeque<_> = parents.iter().copied().filter(|p| p != &selected_parent).collect();
+        let mut mergeset: BlockHashSet = queue.iter().copied().collect();
+        let mut selected_parent_past = BlockHashSet::new();
 
-    // Start traversal from non-selected parents that are not already ancestors of selected_parent
-    for &parent in parents {
-        if parent != selected_parent {
-            if !reachability.is_dag_ancestor_of(parent, selected_parent) {
-                if visited.insert(parent) {
-                    mergeset.push(parent);
-                    queue.push_back(parent);
+        while let Some(current) = queue.pop_front() {
+            let current_parents = self.relations_store.get_parents(current).unwrap_or_else(|err| {
+                println!("WUT");
+                panic!("{err:?}");
+            });
+
+            // For each parent of the current block we check whether it is in the past of the selected parent. If not,
+            // we add it to the resulting merge-set and queue it for further processing.
+            for parent in current_parents.iter() {
+                if mergeset.contains(parent) {
+                    continue;
                 }
-            } else {
-                visited.insert(parent);
+
+                if selected_parent_past.contains(parent) {
+                    continue;
+                }
+
+                if self.reachability_service.is_dag_ancestor_of(*parent, selected_parent) {
+                    selected_parent_past.insert(*parent);
+                    continue;
+                }
+
+                mergeset.insert(*parent);
+                queue.push_back(*parent);
             }
         }
-    }
 
-    // Traverse ancestors of the non-selected parents
-    while let Some(current) = queue.pop_front() {
-        if let Ok(current_parents) = relations.get_parents(current) {
-            for &parent in current_parents.iter() {
-                if !visited.contains(&parent) {
-                    visited.insert(parent);
-                    if !reachability.is_dag_ancestor_of(parent, selected_parent) {
-                        mergeset.push(parent);
-                        queue.push_back(parent);
-                    }
-                }
-            }
-        }
+        mergeset
     }
-
-    mergeset
 }

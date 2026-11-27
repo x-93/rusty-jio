@@ -1,184 +1,632 @@
-use super::errors::{TxValidationError, TxValidationResult};
-use consensus_core::errors::tx::TxRuleError;
-use consensus_core::sign::{SigHashType, calc_ecdsa_signature_hash, calc_schnorr_signature_hash};
-use consensus_core::tx::Transaction;
-use consensus_core::utxo::UtxoView;
-use jio_hashes::Hash;
-use jio_txscript::{TxScriptEngine, TxSignatureVerifier};
+use crate::constants::{MAX_SOMPI, SEQUENCE_LOCK_TIME_DISABLED, SEQUENCE_LOCK_TIME_MASK};
+use jio_consensus_core::{hashing::sighash::SigHashReusedValues, tx::VerifiableTransaction};
+use jio_txscript::{get_sig_op_count, TxScriptEngine};
 
-pub struct TransactionVerifier<'a> {
-    pub tx: &'a Transaction,
-    pub input_idx: usize,
-    pub hash_type: SigHashType,
-}
+use super::{
+    errors::{TxResult, TxRuleError},
+    TransactionValidator,
+};
 
-impl TxSignatureVerifier for TransactionVerifier<'_> {
-    fn compute_schnorr_sighash(&self) -> Hash {
-        calc_schnorr_signature_hash(self.tx, self.input_idx, self.hash_type)
+impl TransactionValidator {
+    pub fn validate_populated_transaction_and_get_fee(&self, tx: &impl VerifiableTransaction, pov_daa_score: u64) -> TxResult<u64> {
+        self.check_transaction_coinbase_maturity(tx, pov_daa_score)?;
+        let total_in = self.check_transaction_input_amounts(tx)?;
+        let total_out = Self::check_transaction_output_values(tx, total_in)?;
+        Self::check_sequence_lock(tx, pov_daa_score)?;
+        Self::check_sig_op_counts(tx)?;
+        self.check_scripts(tx)?;
+
+        Ok(total_in - total_out)
     }
 
-    fn compute_ecdsa_sighash(&self) -> Hash {
-        calc_ecdsa_signature_hash(self.tx, self.input_idx, self.hash_type)
-    }
-}
-
-/// Validates a transaction against the current UTXO set and current DAA score:
-/// 1. Verifies that all referenced UTXOs exist.
-/// 2. Verifies coinbase maturity.
-/// 3. Executes the TxScript engine (unlocking script + locking script) for each input.
-/// 4. Verifies total input amount >= total output amount.
-/// 5. Returns the transaction fee (total_input - total_output).
-pub fn validate_populated_transaction_and_calc_fee(
-    tx: &Transaction,
-    utxo_view: &impl UtxoView,
-    current_daa_score: u64,
-    coinbase_maturity: u64,
-) -> TxValidationResult<u64> {
-    if tx.is_coinbase() {
-        return Ok(0);
-    }
-
-    let mut total_input_value: u64 = 0;
-
-    for (i, input) in tx.inputs.iter().enumerate() {
-        // 1. Fetch referenced UTXO
-        let utxo = utxo_view
-            .get(&input.previous_outpoint)
-            .ok_or(TxValidationError::Rule(TxRuleError::MissingTxOut(
+    fn check_transaction_coinbase_maturity(&self, tx: &impl VerifiableTransaction, pov_daa_score: u64) -> TxResult<()> {
+        if let Some((index, (input, entry))) = tx
+            .populated_inputs()
+            .enumerate()
+            .find(|(_, (_, entry))| entry.is_coinbase && entry.block_daa_score + self.coinbase_maturity > pov_daa_score)
+        {
+            return Err(TxRuleError::ImmatureCoinbaseSpend(
+                index,
                 input.previous_outpoint,
-            )))?;
+                entry.block_daa_score,
+                pov_daa_score,
+                self.coinbase_maturity,
+            ));
+        }
 
-        // 2. Enforce coinbase maturity
-        if utxo.is_coinbase {
-            let mature_daa_score = utxo.block_daa_score + coinbase_maturity;
-            if current_daa_score < mature_daa_score {
-                return Err(TxValidationError::Rule(TxRuleError::ImmatureCoinbaseSpend(
-                    current_daa_score,
-                    mature_daa_score,
-                )));
+        Ok(())
+    }
+
+    fn check_transaction_input_amounts(&self, tx: &impl VerifiableTransaction) -> TxResult<u64> {
+        let mut total: u64 = 0;
+        for (_, entry) in tx.populated_inputs() {
+            if let Some(new_total) = total.checked_add(entry.amount) {
+                total = new_total
+            } else {
+                return Err(TxRuleError::InputAmountOverflow);
+            }
+
+            if total > MAX_SOMPI {
+                return Err(TxRuleError::InputAmountTooHigh);
             }
         }
 
-        // 3. Accumulate input amount
-        total_input_value = total_input_value
-            .checked_add(utxo.amount)
-            .ok_or(TxValidationError::OutputValueOverflow)?;
+        Ok(total)
+    }
 
-        // 4. Verify TxScript signature execution
-        let mut engine = TxScriptEngine::new();
-        let verifier = TransactionVerifier {
-            tx,
-            input_idx: i,
-            hash_type: SigHashType::ALL,
-        };
-
-        let txscript_spk: jio_txscript::ScriptPublicKey = utxo.script_public_key.into();
-        if let Err(err) = engine.execute(&input.signature_script, &txscript_spk, &verifier) {
-            log::debug!("Transaction input {} script execution failed: {:?}", i, err);
-            return Err(TxValidationError::Rule(TxRuleError::InvalidSignature(i)));
+    fn check_transaction_output_values(tx: &impl VerifiableTransaction, total_in: u64) -> TxResult<u64> {
+        // There's no need to check for overflow here because it was already checked by check_transaction_output_value_ranges
+        let total_out: u64 = tx.outputs().iter().map(|out| out.value).sum();
+        if total_in < total_out {
+            return Err(TxRuleError::SpendTooHigh(total_out, total_in));
         }
+
+        Ok(total_out)
     }
 
-    // 5. Total output value
-    let mut total_output_value: u64 = 0;
-    for output in &tx.outputs {
-        total_output_value = total_output_value
-            .checked_add(output.value)
-            .ok_or(TxValidationError::OutputValueOverflow)?;
+    fn check_sequence_lock(tx: &impl VerifiableTransaction, pov_daa_score: u64) -> TxResult<()> {
+        let pov_daa_score: i64 = pov_daa_score as i64;
+        if tx.populated_inputs().filter(|(input, _)| input.sequence & SEQUENCE_LOCK_TIME_DISABLED != SEQUENCE_LOCK_TIME_DISABLED).any(
+            |(input, entry)| {
+                // Given a sequence number, we apply the relative time lock
+                // mask in order to obtain the time lock delta required before
+                // this input can be spent.
+                let relative_lock = (input.sequence & SEQUENCE_LOCK_TIME_MASK) as i64;
+
+                // The relative lock-time for this input is expressed
+                // in blocks so we calculate the relative offset from
+                // the input's DAA score as its converted absolute
+                // lock-time. We subtract one from the relative lock in
+                // order to maintain the original lockTime semantics.
+                //
+                // Note: in the jiopad codebase there's a use in i64 in order to use the -1 value
+                // as None. Here it's not needed, but we still use it to avoid breaking consensus.
+                let lock_daa_score = entry.block_daa_score as i64 + relative_lock - 1;
+
+                lock_daa_score >= pov_daa_score
+            },
+        ) {
+            return Err(TxRuleError::SequenceLockConditionsAreNotMet);
+        }
+        Ok(())
     }
 
-    // 6. Ensure inputs >= outputs
-    if total_output_value > total_input_value {
-        return Err(TxValidationError::SpendExceedsInputs(
-            total_output_value,
-            total_input_value,
-        ));
+    fn check_sig_op_counts<T: VerifiableTransaction>(tx: &T) -> TxResult<()> {
+        for (i, (input, entry)) in tx.populated_inputs().enumerate() {
+            let calculated = get_sig_op_count::<T>(&input.signature_script, &entry.script_public_key);
+            if calculated != input.sig_op_count as u64 {
+                return Err(TxRuleError::WrongSigOpCount(i, input.sig_op_count as u64, calculated));
+            }
+        }
+        Ok(())
     }
 
-    let fee = total_input_value - total_output_value;
-    Ok(fee)
+    fn check_scripts(&self, tx: &impl VerifiableTransaction) -> TxResult<()> {
+        let mut reused_values = SigHashReusedValues::new();
+        for (i, (input, entry)) in tx.populated_inputs().enumerate() {
+            let mut engine = TxScriptEngine::from_transaction_input(tx, input, i, entry, &mut reused_values, &self.sig_cache)
+                .map_err(TxRuleError::SignatureInvalid)?;
+            engine.execute().map_err(TxRuleError::SignatureInvalid)?;
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use consensus_core::subnets::SubnetworkId;
-    use consensus_core::tx::{
-        ScriptPublicKey, TransactionInput, TransactionOutpoint, TransactionOutput, UtxoEntry,
-    };
-    use consensus_core::utxo::UtxoCollection;
-    use jio_txscript::standard::pay_to_pubkey_script;
+    use super::super::errors::TxRuleError;
+    use core::str::FromStr;
+    use itertools::Itertools;
+    use jio_consensus_core::sign::sign;
+    use jio_consensus_core::subnets::SubnetworkId;
+    use jio_consensus_core::tx::{MutableTransaction, PopulatedTransaction, ScriptVec, TransactionId, UtxoEntry};
+    use jio_consensus_core::tx::{ScriptPublicKey, Transaction, TransactionInput, TransactionOutpoint, TransactionOutput};
+    use jio_txscript_errors::TxScriptError;
     use secp256k1::Secp256k1;
+    use smallvec::SmallVec;
+    use std::iter::once;
+
+    use crate::{params::MAINNET_PARAMS, processes::transaction_validator::TransactionValidator};
 
     #[test]
-    fn test_populated_validation_schnorr_p2pk() {
-        use jio_txscript::ScriptBuilder;
+    fn check_signature_test() {
+        let mut params = MAINNET_PARAMS.clone();
+        params.max_tx_inputs = 10;
+        params.max_tx_outputs = 15;
+        let tv = TransactionValidator::new(
+            params.max_tx_inputs,
+            params.max_tx_outputs,
+            params.max_signature_script_len,
+            params.max_script_public_key_len,
+            params.ghostdag_k,
+            params.coinbase_payload_script_public_key_max_len,
+            params.coinbase_maturity,
+        );
 
-        let secp = Secp256k1::new();
-        let keypair = secp256k1::Keypair::new(&secp, &mut rand::thread_rng());
-        let (x_only, _) = keypair.x_only_public_key();
+        let prev_tx_id = TransactionId::from_str("746915c8dfc5e1550eacbe1d87625a105750cf1a65aaddd1baa60f8bcf7e953c").unwrap();
 
-        // 1. Create a UTXO with P2PK locking script
-        let p2pk_script = pay_to_pubkey_script(&x_only.serialize());
-        let spk = ScriptPublicKey::from(p2pk_script);
+        let mut bytes = [0u8; 66];
+        faster_hex::hex_decode("4176cf2ee56b3eed1e8da083851f41cae11532fc70a63ca1ca9f17bc9a4c2fd3dcdf60df1c1a57465f0d112995a6f289511c8e0a79c806fb79165544a439d11c0201".as_bytes(), &mut bytes).unwrap();
+        let signature_script = bytes.to_vec();
 
-        let outpoint = TransactionOutpoint::new(Hash::from_le_u64([42, 0, 0, 0]), 0);
-        let utxo = UtxoEntry::new(1_000_000, spk, 100, false);
+        let mut bytes = [0u8; 34];
+        faster_hex::hex_decode("20e1d5835e09f3c3dad209debcb7b3bf3fb0e0d9642471f5db36c9ea58338b06beac".as_bytes(), &mut bytes).unwrap();
+        let script_pub_key_1 = SmallVec::from(bytes.to_vec());
 
-        let mut utxo_collection = UtxoCollection::new();
-        utxo_collection.insert(outpoint, utxo);
+        let mut bytes = [0u8; 34];
+        faster_hex::hex_decode("200749c89953b463d1e186a16a941f9354fa3fff313c391149e47961b95dd4df28ac".as_bytes(), &mut bytes).unwrap();
+        let script_pub_key_2 = SmallVec::from(bytes.to_vec());
 
-        // 2. Construct transaction spending this UTXO
-        let dummy_input = TransactionInput::new(outpoint, vec![], 0, 1);
-        let output = TransactionOutput::new(990_000, ScriptPublicKey::default());
-        let mut tx = Transaction::new(
-            1,
-            vec![dummy_input],
-            vec![output],
+        let tx = Transaction::new(
             0,
-            SubnetworkId::default(),
+            vec![TransactionInput {
+                previous_outpoint: TransactionOutpoint { transaction_id: prev_tx_id, index: 1 },
+                signature_script,
+                sequence: 0,
+                sig_op_count: 1,
+            }],
+            vec![
+                TransactionOutput { value: 10360487799, script_public_key: ScriptPublicKey::new(0, script_pub_key_2) },
+                TransactionOutput { value: 10518958752, script_public_key: ScriptPublicKey::new(0, script_pub_key_1.clone()) },
+            ],
+            0,
+            SubnetworkId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
             0,
             vec![],
         );
 
-        // 3. Sign transaction input using Schnorr signature
-        let sighash = calc_schnorr_signature_hash(&tx, 0, SigHashType::ALL);
-        let msg = secp256k1::Message::from_digest(sighash.as_bytes());
-        let sig = secp.sign_schnorr(&msg, &keypair);
+        let populated_tx = PopulatedTransaction::new(
+            &tx,
+            vec![UtxoEntry {
+                amount: 20879456551,
+                script_public_key: ScriptPublicKey::new(0, script_pub_key_1),
+                block_daa_score: 32022768,
+                is_coinbase: false,
+            }],
+        );
 
-        // Set signature script: push 64-byte signature
-        tx.inputs[0].signature_script = ScriptBuilder::new().add_data(&sig[..]).drain();
-
-        // 4. Validate populated transaction
-        let fee =
-            validate_populated_transaction_and_calc_fee(&tx, &utxo_collection, 200, 100).unwrap();
-        assert_eq!(fee, 10_000); // 1_000_000 - 990_000
+        tv.check_scripts(&populated_tx).expect("Signature check failed");
     }
 
     #[test]
-    fn test_populated_validation_immature_coinbase() {
-        let outpoint = TransactionOutpoint::new(Hash::from_le_u64([99, 0, 0, 0]), 0);
-        let utxo = UtxoEntry::new(500, ScriptPublicKey::default(), 100, true); // Coinbase at DAA 100
+    fn check_incorrect_signature_test() {
+        let mut params = MAINNET_PARAMS.clone();
+        params.max_tx_inputs = 10;
+        params.max_tx_outputs = 15;
+        let tv = TransactionValidator::new(
+            params.max_tx_inputs,
+            params.max_tx_outputs,
+            params.max_signature_script_len,
+            params.max_script_public_key_len,
+            params.ghostdag_k,
+            params.coinbase_payload_script_public_key_max_len,
+            params.coinbase_maturity,
+        );
 
-        let mut utxo_collection = UtxoCollection::new();
-        utxo_collection.insert(outpoint, utxo);
+        // Taken from: 3f582463d73c77d93f278b7bf649bd890e75fe9bb8a1edd7a6854df1a2a2bfc1
+        let prev_tx_id = TransactionId::from_str("746915c8dfc5e1550eacbe1d87625a105750cf1a65aaddd1baa60f8bcf7e953c").unwrap();
+
+        let mut bytes = [0u8; 66];
+        faster_hex::hex_decode("4176cf2ee56b3eed1e8da083851f41cae11532fc70a63ca1ca9f17bc9a4c2fd3dcdf60df1c1a57465f0d112995a6f289511c8e0a79c806fb79165544a439d11c0201".as_bytes(), &mut bytes).unwrap();
+        let signature_script = bytes.to_vec();
+
+        let mut bytes = [0u8; 34];
+        faster_hex::hex_decode("20e1d5835e09f3c3dad209debcb7b3bf3fb0e0d9642471f5db36c9ea58338b06beac".as_bytes(), &mut bytes).unwrap();
+        let script_pub_key_1 = SmallVec::from(bytes.to_vec());
+
+        let mut bytes = [0u8; 34];
+        faster_hex::hex_decode("200749c89953b463d1e186a16a941f9354fa3fff313c391149e47961b95dd4df28ac".as_bytes(), &mut bytes).unwrap();
+        let script_pub_key_2 = SmallVec::from(bytes.to_vec());
 
         let tx = Transaction::new(
-            1,
-            vec![TransactionInput::new(outpoint, vec![], 0, 1)],
-            vec![TransactionOutput::new(400, ScriptPublicKey::default())],
             0,
-            SubnetworkId::default(),
+            vec![TransactionInput {
+                previous_outpoint: TransactionOutpoint { transaction_id: prev_tx_id, index: 1 },
+                signature_script,
+                sequence: 0,
+                sig_op_count: 1,
+            }],
+            vec![
+                TransactionOutput { value: 10360487799, script_public_key: ScriptPublicKey::new(0, script_pub_key_2.clone()) },
+                TransactionOutput { value: 10518958752, script_public_key: ScriptPublicKey::new(0, script_pub_key_1) },
+            ],
+            0,
+            SubnetworkId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
             0,
             vec![],
         );
 
-        // Maturity is 100 blocks; at current DAA score 150, 150 < 100 + 100 = 200 -> immature!
-        assert_eq!(
-            validate_populated_transaction_and_calc_fee(&tx, &utxo_collection, 150, 100),
-            Err(TxValidationError::Rule(TxRuleError::ImmatureCoinbaseSpend(
-                150, 200
-            )))
+        let populated_tx = PopulatedTransaction::new(
+            &tx,
+            vec![UtxoEntry {
+                amount: 20879456551,
+                script_public_key: ScriptPublicKey::new(0, script_pub_key_2),
+                block_daa_score: 32022768,
+                is_coinbase: false,
+            }],
         );
+
+        assert!(tv.check_scripts(&populated_tx).is_err(), "Failing Signature Test Failed");
+    }
+
+    #[test]
+    fn check_multi_signature_test() {
+        let mut params = MAINNET_PARAMS.clone();
+        params.max_tx_inputs = 10;
+        params.max_tx_outputs = 15;
+        let tv = TransactionValidator::new(
+            params.max_tx_inputs,
+            params.max_tx_outputs,
+            params.max_signature_script_len,
+            params.max_script_public_key_len,
+            params.ghostdag_k,
+            params.coinbase_payload_script_public_key_max_len,
+            params.coinbase_maturity,
+        );
+
+        // Taken from: d839d29b549469d0f9a23e51febe68d4084967a6a477868b511a5a8d88c5ae06
+        let prev_tx_id = TransactionId::from_str("63020db736215f8b1105a9281f7bcbb6473d965ecc45bb2fb5da59bd35e6ff84").unwrap();
+
+        let mut bytes = [0u8; 269];
+        faster_hex::hex_decode("41ca6f8d104b47ca8ab133d98b3794b49f00ec5d2dce8253e78de035dfbc8f40a2fefa3086c3a181d9f1755a8f4ada4f8a4b8982b361853c8020009e1a752debce0141fdb58c2c25fcfe37d427967c34700f92e9eb1df0f2f9ff366444d92357ff35a270ee5445287031e4c0f72acda20876ccf918de1039a41e9b5f83b3737223f995014c875220ecdd9ec9f2c53ed8e5a170cc88354e133299022da55e1e8bd3c61d8b9dcbd7df2068f191b6aca3d9d8cfa2edb0c44a10fc87dc36b62e1d02228257ccdf979b1fce20b1503ef14aa6773ba3a1f012dbea2992e181766c35c5bc17465b5f57807540bf2006e161ced6b77c11b9a317080a899121a9c6df30a76490402f9a3b7e18bce97b54ae".as_bytes(), &mut bytes).unwrap();
+        let signature_script = bytes.to_vec();
+
+        let mut bytes = [0u8; 35];
+        faster_hex::hex_decode("aa2071b6c2c604a8830a1484ba469e845c37bb0af32f044bc8fd0c892c8878419e8587".as_bytes(), &mut bytes)
+            .unwrap();
+        let script_pub_key_1 = SmallVec::from(bytes.to_vec());
+
+        let mut bytes = [0u8; 34];
+        faster_hex::hex_decode("206c376f9da440494e18b283803698ed13249af93be3e99f58f42d7d82744d3d15ac".as_bytes(), &mut bytes).unwrap();
+        let script_pub_key_2 = SmallVec::from(bytes.to_vec());
+
+        let tx = Transaction::new(
+            0,
+            vec![TransactionInput {
+                previous_outpoint: TransactionOutpoint { transaction_id: prev_tx_id, index: 0 },
+                signature_script,
+                sequence: 0,
+                sig_op_count: 4,
+            }],
+            vec![
+                TransactionOutput { value: 10000000000000, script_public_key: ScriptPublicKey::new(0, script_pub_key_2) },
+                TransactionOutput { value: 2792999990000, script_public_key: ScriptPublicKey::new(0, script_pub_key_1.clone()) },
+            ],
+            0,
+            SubnetworkId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            0,
+            vec![],
+        );
+
+        let populated_tx = PopulatedTransaction::new(
+            &tx,
+            vec![UtxoEntry {
+                amount: 12793000000000,
+                script_public_key: ScriptPublicKey::new(0, script_pub_key_1),
+                block_daa_score: 36151168,
+                is_coinbase: false,
+            }],
+        );
+        tv.check_scripts(&populated_tx).expect("Signature check failed");
+    }
+
+    #[test]
+    fn check_last_sig_incorrect_multi_signature_test() {
+        let mut params = MAINNET_PARAMS.clone();
+        params.max_tx_inputs = 10;
+        params.max_tx_outputs = 15;
+        let tv = TransactionValidator::new(
+            params.max_tx_inputs,
+            params.max_tx_outputs,
+            params.max_signature_script_len,
+            params.max_script_public_key_len,
+            params.ghostdag_k,
+            params.coinbase_payload_script_public_key_max_len,
+            params.coinbase_maturity,
+        );
+
+        // Taken from: d839d29b549469d0f9a23e51febe68d4084967a6a477868b511a5a8d88c5ae06
+        let prev_tx_id = TransactionId::from_str("63020db736215f8b1105a9281f7bcbb6473d965ecc45bb2fb5da59bd35e6ff84").unwrap();
+
+        let mut bytes = [0u8; 269];
+        faster_hex::hex_decode("41ca6f8d104b47ca8ab133d98b3794b49f00ec5d2dce8253e78de035dfbc8f40a2fefa3086c3a181d9f1755a8f4ada4f8a4b8982b361853c8020009e1a752debce0141fdb58c2c25fcfe37d427967c34700f92e9eb1df0f2f9ff366444d92357ff3da270ee5445287031e4c0f72acda20876ccf918de1039a41e9b5f83b3737223f995014c875220ecdd9ec9f2c53ed8e5a170cc88354e133299022da55e1e8bd3c61d8b9dcbd7df2068f191b6aca3d9d8cfa2edb0c44a10fc87dc36b62e1d02228257ccdf979b1fce20b1503ef14aa6773ba3a1f012dbea2992e181766c35c5bc17465b5f57807540bf2006e161ced6b77c11b9a317080a899121a9c6df30a76490402f9a3b7e18bce97b54ae".as_bytes(), &mut bytes).unwrap();
+        let signature_script = bytes.to_vec();
+
+        let mut bytes = [0u8; 35];
+        faster_hex::hex_decode("aa2071b6c2c604a8830a1484ba469e845c37bb0af32f044bc8fd0c892c8878419e8587".as_bytes(), &mut bytes)
+            .unwrap();
+        let script_pub_key_1 = SmallVec::from(bytes.to_vec());
+
+        let mut bytes = [0u8; 34];
+        faster_hex::hex_decode("206c376f9da440494e18b283803698ed13249af93be3e99f58f42d7d82744d3d15ac".as_bytes(), &mut bytes).unwrap();
+        let script_pub_key_2 = SmallVec::from(bytes.to_vec());
+
+        let tx = Transaction::new(
+            0,
+            vec![TransactionInput {
+                previous_outpoint: TransactionOutpoint { transaction_id: prev_tx_id, index: 0 },
+                signature_script,
+                sequence: 0,
+                sig_op_count: 4,
+            }],
+            vec![
+                TransactionOutput { value: 10000000000000, script_public_key: ScriptPublicKey::new(0, script_pub_key_2) },
+                TransactionOutput { value: 2792999990000, script_public_key: ScriptPublicKey::new(0, script_pub_key_1.clone()) },
+            ],
+            0,
+            SubnetworkId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            0,
+            vec![],
+        );
+
+        let populated_tx = PopulatedTransaction::new(
+            &tx,
+            vec![UtxoEntry {
+                amount: 12793000000000,
+                script_public_key: ScriptPublicKey::new(0, script_pub_key_1),
+                block_daa_score: 36151168,
+                is_coinbase: false,
+            }],
+        );
+
+        assert!(tv.check_scripts(&populated_tx) == Err(TxRuleError::SignatureInvalid(TxScriptError::NullFail)));
+    }
+
+    #[test]
+    fn check_first_sig_incorrect_multi_signature_test() {
+        let mut params = MAINNET_PARAMS.clone();
+        params.max_tx_inputs = 10;
+        params.max_tx_outputs = 15;
+        let tv = TransactionValidator::new(
+            params.max_tx_inputs,
+            params.max_tx_outputs,
+            params.max_signature_script_len,
+            params.max_script_public_key_len,
+            params.ghostdag_k,
+            params.coinbase_payload_script_public_key_max_len,
+            params.coinbase_maturity,
+        );
+
+        // Taken from: d839d29b549469d0f9a23e51febe68d4084967a6a477868b511a5a8d88c5ae06
+        let prev_tx_id = TransactionId::from_str("63020db736215f8b1105a9281f7bcbb6473d965ecc45bb2fb5da59bd35e6ff84").unwrap();
+
+        let mut bytes = [0u8; 269];
+        faster_hex::hex_decode("41ca6f8d104b47ca8ab133d98b3794b49f00ec5d2dce8253e78de035dfbc8f41a2fefa3086c3a181d9f1755a8f4ada4f8a4b8982b361853c8020009e1a752debce0141fdb58c2c25fcfe37d427967c34700f92e9eb1df0f2f9ff366444d92357ff35a270ee5445287031e4c0f72acda20876ccf918de1039a41e9b5f83b3737223f995014c875220ecdd9ec9f2c53ed8e5a170cc88354e133299022da55e1e8bd3c61d8b9dcbd7df2068f191b6aca3d9d8cfa2edb0c44a10fc87dc36b62e1d02228257ccdf979b1fce20b1503ef14aa6773ba3a1f012dbea2992e181766c35c5bc17465b5f57807540bf2006e161ced6b77c11b9a317080a899121a9c6df30a76490402f9a3b7e18bce97b54ae".as_bytes(), &mut bytes).unwrap();
+        let signature_script = bytes.to_vec();
+
+        let mut bytes = [0u8; 35];
+        faster_hex::hex_decode("aa2071b6c2c604a8830a1484ba469e845c37bb0af32f044bc8fd0c892c8878419e8587".as_bytes(), &mut bytes)
+            .unwrap();
+        let script_pub_key_1 = SmallVec::from(bytes.to_vec());
+
+        let mut bytes = [0u8; 34];
+        faster_hex::hex_decode("206c376f9da440494e18b283803698ed13249af93be3e99f58f42d7d82744d3d15ac".as_bytes(), &mut bytes).unwrap();
+        let script_pub_key_2 = SmallVec::from(bytes.to_vec());
+
+        let tx = Transaction::new(
+            0,
+            vec![TransactionInput {
+                previous_outpoint: TransactionOutpoint { transaction_id: prev_tx_id, index: 0 },
+                signature_script,
+                sequence: 0,
+                sig_op_count: 4,
+            }],
+            vec![
+                TransactionOutput { value: 10000000000000, script_public_key: ScriptPublicKey::new(0, script_pub_key_2) },
+                TransactionOutput { value: 2792999990000, script_public_key: ScriptPublicKey::new(0, script_pub_key_1.clone()) },
+            ],
+            0,
+            SubnetworkId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            0,
+            vec![],
+        );
+
+        let populated_tx = PopulatedTransaction::new(
+            &tx,
+            vec![UtxoEntry {
+                amount: 12793000000000,
+                script_public_key: ScriptPublicKey::new(0, script_pub_key_1),
+                block_daa_score: 36151168,
+                is_coinbase: false,
+            }],
+        );
+
+        assert!(tv.check_scripts(&populated_tx) == Err(TxRuleError::SignatureInvalid(TxScriptError::NullFail)));
+    }
+
+    #[test]
+    fn check_empty_incorrect_multi_signature_test() {
+        let mut params = MAINNET_PARAMS.clone();
+        params.max_tx_inputs = 10;
+        params.max_tx_outputs = 15;
+        let tv = TransactionValidator::new(
+            params.max_tx_inputs,
+            params.max_tx_outputs,
+            params.max_signature_script_len,
+            params.max_script_public_key_len,
+            params.ghostdag_k,
+            params.coinbase_payload_script_public_key_max_len,
+            params.coinbase_maturity,
+        );
+
+        // Taken from: d839d29b549469d0f9a23e51febe68d4084967a6a477868b511a5a8d88c5ae06
+        let prev_tx_id = TransactionId::from_str("63020db736215f8b1105a9281f7bcbb6473d965ecc45bb2fb5da59bd35e6ff84").unwrap();
+
+        let mut bytes = [0u8; 139];
+        faster_hex::hex_decode("00004c875220ecdd9ec9f2c53ed8e5a170cc88354e133299022da55e1e8bd3c61d8b9dcbd7df2068f191b6aca3d9d8cfa2edb0c44a10fc87dc36b62e1d02228257ccdf979b1fce20b1503ef14aa6773ba3a1f012dbea2992e181766c35c5bc17465b5f57807540bf2006e161ced6b77c11b9a317080a899121a9c6df30a76490402f9a3b7e18bce97b54ae".as_bytes(), &mut bytes).unwrap();
+        let signature_script = bytes.to_vec();
+
+        let mut bytes = [0u8; 35];
+        faster_hex::hex_decode("aa2071b6c2c604a8830a1484ba469e845c37bb0af32f044bc8fd0c892c8878419e8587".as_bytes(), &mut bytes)
+            .unwrap();
+        let script_pub_key_1 = SmallVec::from(bytes.to_vec());
+
+        let mut bytes = [0u8; 34];
+        faster_hex::hex_decode("206c376f9da440494e18b283803698ed13249af93be3e99f58f42d7d82744d3d15ac".as_bytes(), &mut bytes).unwrap();
+        let script_pub_key_2 = SmallVec::from(bytes.to_vec());
+
+        let tx = Transaction::new(
+            0,
+            vec![TransactionInput {
+                previous_outpoint: TransactionOutpoint { transaction_id: prev_tx_id, index: 0 },
+                signature_script,
+                sequence: 0,
+                sig_op_count: 4,
+            }],
+            vec![
+                TransactionOutput { value: 10000000000000, script_public_key: ScriptPublicKey::new(0, script_pub_key_2) },
+                TransactionOutput { value: 2792999990000, script_public_key: ScriptPublicKey::new(0, script_pub_key_1.clone()) },
+            ],
+            0,
+            SubnetworkId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            0,
+            vec![],
+        );
+
+        let populated_tx = PopulatedTransaction::new(
+            &tx,
+            vec![UtxoEntry {
+                amount: 12793000000000,
+                script_public_key: ScriptPublicKey::new(0, script_pub_key_1),
+                block_daa_score: 36151168,
+                is_coinbase: false,
+            }],
+        );
+
+        let result = tv.check_scripts(&populated_tx);
+        assert!(result == Err(TxRuleError::SignatureInvalid(TxScriptError::EvalFalse)));
+    }
+
+    #[test]
+    fn check_non_push_only_script_sig_test() {
+        // We test a situation where the script itself is valid, but the script signature is not push only
+        let params = MAINNET_PARAMS.clone();
+        let tv = TransactionValidator::new(
+            params.max_tx_inputs,
+            params.max_tx_outputs,
+            params.max_signature_script_len,
+            params.max_script_public_key_len,
+            params.ghostdag_k,
+            params.coinbase_payload_script_public_key_max_len,
+            params.coinbase_maturity,
+        );
+
+        let prev_tx_id = TransactionId::from_str("1111111111111111111111111111111111111111111111111111111111111111").unwrap();
+
+        let mut bytes = [0u8; 2];
+        faster_hex::hex_decode("5175".as_bytes(), &mut bytes).unwrap(); // OP_TRUE OP_DROP
+        let signature_script = bytes.to_vec();
+
+        let mut bytes = [0u8; 1];
+        faster_hex::hex_decode("51".as_bytes(), &mut bytes) // OP_TRUE
+            .unwrap();
+        let script_pub_key_1 = SmallVec::from(bytes.to_vec());
+
+        let tx = Transaction::new(
+            0,
+            vec![TransactionInput {
+                previous_outpoint: TransactionOutpoint { transaction_id: prev_tx_id, index: 0 },
+                signature_script,
+                sequence: 0,
+                sig_op_count: 4,
+            }],
+            vec![TransactionOutput { value: 2792999990000, script_public_key: ScriptPublicKey::new(0, script_pub_key_1.clone()) }],
+            0,
+            SubnetworkId::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            0,
+            vec![],
+        );
+
+        let populated_tx = PopulatedTransaction::new(
+            &tx,
+            vec![UtxoEntry {
+                amount: 12793000000000,
+                script_public_key: ScriptPublicKey::new(0, script_pub_key_1),
+                block_daa_score: 36151168,
+                is_coinbase: false,
+            }],
+        );
+
+        let result = tv.check_scripts(&populated_tx);
+        assert!(result == Err(TxRuleError::SignatureInvalid(TxScriptError::SignatureScriptNotPushOnly)));
+    }
+
+    #[test]
+    fn test_sign() {
+        let params = MAINNET_PARAMS.clone();
+        let tv = TransactionValidator::new(
+            params.max_tx_inputs,
+            params.max_tx_outputs,
+            params.max_signature_script_len,
+            params.max_script_public_key_len,
+            params.ghostdag_k,
+            params.coinbase_payload_script_public_key_max_len,
+            params.coinbase_maturity,
+        );
+
+        let secp = Secp256k1::new();
+        let (secret_key, public_key) = secp.generate_keypair(&mut rand::thread_rng());
+        let (public_key, _) = public_key.x_only_public_key();
+        let script_pub_key = once(0x20).chain(public_key.serialize().into_iter()).chain(once(0xac)).collect_vec();
+        let script_pub_key = ScriptVec::from_slice(&script_pub_key);
+
+        let prev_tx_id = TransactionId::from_str("880eb9819a31821d9d2399e2f35e2433b72637e393d71ecc9b8d0250f49153c3").unwrap();
+        let unsigned_tx = Transaction::new(
+            0,
+            vec![
+                TransactionInput {
+                    previous_outpoint: TransactionOutpoint { transaction_id: prev_tx_id, index: 0 },
+                    signature_script: vec![],
+                    sequence: 0,
+                    sig_op_count: 0,
+                },
+                TransactionInput {
+                    previous_outpoint: TransactionOutpoint { transaction_id: prev_tx_id, index: 1 },
+                    signature_script: vec![],
+                    sequence: 1,
+                    sig_op_count: 0,
+                },
+                TransactionInput {
+                    previous_outpoint: TransactionOutpoint { transaction_id: prev_tx_id, index: 2 },
+                    signature_script: vec![],
+                    sequence: 2,
+                    sig_op_count: 0,
+                },
+            ],
+            vec![
+                TransactionOutput { value: 300, script_public_key: ScriptPublicKey::new(0, script_pub_key.clone()) },
+                TransactionOutput { value: 300, script_public_key: ScriptPublicKey::new(0, script_pub_key.clone()) },
+            ],
+            1615462089000,
+            SubnetworkId::from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            0,
+            vec![],
+        );
+
+        let entries = vec![
+            UtxoEntry {
+                amount: 100,
+                script_public_key: ScriptPublicKey::new(0, script_pub_key.clone()),
+                block_daa_score: 0,
+                is_coinbase: false,
+            },
+            UtxoEntry {
+                amount: 200,
+                script_public_key: ScriptPublicKey::new(0, script_pub_key.clone()),
+                block_daa_score: 0,
+                is_coinbase: false,
+            },
+            UtxoEntry {
+                amount: 300,
+                script_public_key: ScriptPublicKey::new(0, script_pub_key),
+                block_daa_score: 0,
+                is_coinbase: false,
+            },
+        ];
+        let signed_tx = sign(MutableTransaction::with_entries(unsigned_tx, entries), secret_key.secret_bytes());
+        let populated_tx = signed_tx.as_verifiable();
+        assert_eq!(tv.check_scripts(&populated_tx), Ok(()));
+        assert_eq!(TransactionValidator::check_sig_op_counts(&populated_tx), Ok(()));
     }
 }

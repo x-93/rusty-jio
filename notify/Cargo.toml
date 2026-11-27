@@ -1,0 +1,15 @@
+[package]
+name = "jio-notify"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-channel = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+futures-util = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+borsh = { workspace = true }

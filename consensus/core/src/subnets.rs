@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 
 pub const SUBNETWORK_ID_SIZE: usize = 20;
+pub const SUBNETWORK_ID_NATIVE: SubnetworkId = SubnetworkId::NATIVE;
+pub const SUBNETWORK_ID_COINBASE: SubnetworkId = SubnetworkId::COINBASE;
 
 #[derive(
     Clone,
@@ -30,6 +32,13 @@ impl SubnetworkId {
     pub const NATIVE: SubnetworkId = SubnetworkId([0u8; SUBNETWORK_ID_SIZE]);
     pub const COINBASE: SubnetworkId =
         SubnetworkId([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+    #[inline(always)]
+    pub const fn from_byte(b: u8) -> Self {
+        let mut bytes = [0u8; SUBNETWORK_ID_SIZE];
+        bytes[0] = b;
+        Self(bytes)
+    }
 
     #[inline(always)]
     pub const fn from_bytes(bytes: [u8; SUBNETWORK_ID_SIZE]) -> Self {

@@ -18,10 +18,11 @@ impl<TData> CachedDbItem<TData>
 where
     TData: Clone + Send + Sync + Serialize + DeserializeOwned,
 {
-    pub fn new(db: Arc<DB>, prefix: &'static [u8]) -> Self {
+    pub fn new(db: Arc<DB>, prefix: impl Into<Vec<u8>>) -> Self {
+        let prefix_bytes: Vec<u8> = prefix.into();
         Self {
             db,
-            key: DbKey::prefix_only(prefix),
+            key: DbKey::prefix_only(&prefix_bytes),
             cached: Arc::new(RwLock::new(None)),
         }
     }
@@ -45,11 +46,34 @@ where
         Ok(data)
     }
 
+    #[inline(always)]
+    pub fn read(&self) -> StoreResult<TData> {
+        self.get()
+    }
+
     pub fn set(&self, writer: &mut impl DbWriter, data: TData) -> StoreResult<()> {
         let bytes = bincode::serialize(&data)?;
         writer.put(self.key.as_ref(), &bytes)?;
         *self.cached.write() = Some(data);
         Ok(())
+    }
+
+    pub fn write(&self, mut writer: impl DbWriter, data: &TData) -> StoreResult<()> {
+        let bytes = bincode::serialize(data)?;
+        writer.put(self.key.as_ref(), &bytes)?;
+        *self.cached.write() = Some(data.clone());
+        Ok(())
+    }
+
+    pub fn update(
+        &self,
+        mut writer: impl DbWriter,
+        op: impl FnOnce(TData) -> TData,
+    ) -> StoreResult<TData> {
+        let current = self.read()?;
+        let updated = op(current);
+        self.write(&mut writer, &updated)?;
+        Ok(updated)
     }
 
     pub fn remove(&self, writer: &mut impl DbWriter) -> StoreResult<()> {

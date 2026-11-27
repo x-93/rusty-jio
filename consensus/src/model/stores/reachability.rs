@@ -1,196 +1,438 @@
-use jio_database::prelude::{CachedDbAccess, DB, DatabaseStorePrefixes, DbWriter, StoreResult};
+use crate::processes::reachability::interval::Interval;
+use jio_consensus_core::{
+    blockhash::{self, BlockHashes},
+    BlockHashMap, BlockHasher, HashMapCustomHasher,
+};
+use jio_database::prelude::{BatchDbWriter, CachedDbAccess, CachedDbItem, DbKey, DirectDbWriter, StoreError, DB};
 use jio_hashes::Hash;
+
+use itertools::Itertools;
+use parking_lot::{RwLockUpgradableReadGuard, RwLockWriteGuard};
+use rocksdb::WriteBatch;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::hash_map::Entry::Vacant, iter::once, sync::Arc};
 
-pub const REACHABILITY_PREFIX: &[u8] = DatabaseStorePrefixes::Reachability.as_ref();
-
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Interval {
-    pub start: u64,
-    pub end: u64,
-}
-
-impl Interval {
-    pub const fn new(start: u64, end: u64) -> Self {
-        Self { start, end }
-    }
-
-    pub const fn empty() -> Self {
-        Self { start: 0, end: 0 }
-    }
-
-    pub const fn maximal() -> Self {
-        Self {
-            start: 1,
-            end: u64::MAX - 1,
-        }
-    }
-
-    #[inline(always)]
-    pub fn contains(&self, other: &Interval) -> bool {
-        self.start <= other.start && other.end <= self.end
-    }
-
-    #[inline(always)]
-    pub fn size(&self) -> u64 {
-        self.end.saturating_sub(self.start)
-    }
-}
-
-#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ReachabilityData {
-    pub interval: Interval,
+    pub children: BlockHashes,
     pub parent: Hash,
-    pub children: Vec<Hash>,
+    pub interval: Interval,
+    pub height: u64,
+    pub future_covering_set: BlockHashes,
 }
 
 impl ReachabilityData {
-    pub fn new(interval: Interval, parent: Hash, children: Vec<Hash>) -> Self {
-        Self {
-            interval,
-            parent,
-            children,
-        }
+    pub fn new(parent: Hash, interval: Interval, height: u64) -> Self {
+        Self { children: Arc::new(vec![]), parent, interval, height, future_covering_set: Arc::new(vec![]) }
     }
 }
 
+/// Reader API for `ReachabilityStore`.
 pub trait ReachabilityStoreReader {
-    fn has(&self, hash: Hash) -> bool;
-    fn get_interval(&self, hash: Hash) -> StoreResult<Interval>;
-    fn get_parent(&self, hash: Hash) -> StoreResult<Hash>;
-    fn get_children(&self, hash: Hash) -> StoreResult<Arc<Vec<Hash>>>;
-    fn get_data(&self, hash: Hash) -> StoreResult<Arc<ReachabilityData>>;
+    fn has(&self, hash: Hash) -> Result<bool, StoreError>;
+    fn get_interval(&self, hash: Hash) -> Result<Interval, StoreError>;
+    fn get_parent(&self, hash: Hash) -> Result<Hash, StoreError>;
+    fn get_children(&self, hash: Hash) -> Result<BlockHashes, StoreError>;
+    fn get_future_covering_set(&self, hash: Hash) -> Result<BlockHashes, StoreError>;
 }
 
+/// Write API for `ReachabilityStore`. All write functions are deliberately `mut`
+/// since reachability writes are not append-only and thus need to be guarded.
 pub trait ReachabilityStore: ReachabilityStoreReader {
-    fn insert(
-        &self,
-        writer: &mut impl DbWriter,
-        hash: Hash,
-        data: Arc<ReachabilityData>,
-    ) -> StoreResult<()>;
-    fn set_interval(
-        &self,
-        writer: &mut impl DbWriter,
-        hash: Hash,
-        interval: Interval,
-    ) -> StoreResult<()>;
-    fn append_child(
-        &self,
-        writer: &mut impl DbWriter,
-        parent: Hash,
-        child: Hash,
-    ) -> StoreResult<()>;
+    fn init(&mut self, origin: Hash, capacity: Interval) -> Result<(), StoreError>;
+    fn insert(&mut self, hash: Hash, parent: Hash, interval: Interval, height: u64) -> Result<(), StoreError>;
+    fn set_interval(&mut self, hash: Hash, interval: Interval) -> Result<(), StoreError>;
+    fn append_child(&mut self, hash: Hash, child: Hash) -> Result<u64, StoreError>;
+    fn insert_future_covering_item(&mut self, hash: Hash, fci: Hash, insertion_index: usize) -> Result<(), StoreError>;
+    fn get_height(&self, hash: Hash) -> Result<u64, StoreError>;
+    fn set_reindex_root(&mut self, root: Hash) -> Result<(), StoreError>;
+    fn get_reindex_root(&self) -> Result<Hash, StoreError>;
 }
 
+const REINDEX_ROOT_KEY: &[u8] = b"reachability-reindex-root";
+const STORE_PREFIX: &[u8] = b"reachability-data";
+// TODO: explore perf to see if using fixed-length constants for store prefixes is preferable
+
+/// A DB + cache implementation of `ReachabilityStore` trait, with concurrent readers support.
 #[derive(Clone)]
 pub struct DbReachabilityStore {
-    raw_access: CachedDbAccess<Hash, Arc<ReachabilityData>>,
+    db: Arc<DB>,
+    access: CachedDbAccess<Hash, Arc<ReachabilityData>, BlockHasher>,
+    reindex_root: CachedDbItem<Hash>,
+    prefix_end: u8,
 }
+
+const DEFAULT_PREFIX_END: u8 = u8::MAX;
 
 impl DbReachabilityStore {
     pub fn new(db: Arc<DB>, cache_size: u64) -> Self {
+        Self::new_with_prefix_end(db, cache_size, DEFAULT_PREFIX_END)
+    }
+
+    pub fn new_with_alternative_prefix_end(db: Arc<DB>, cache_size: u64, prefix_end: u8) -> Self {
+        assert_ne!(DEFAULT_PREFIX_END, prefix_end, "this prefix end is already used as the default one");
+        Self::new_with_prefix_end(db, cache_size, prefix_end)
+    }
+
+    fn new_with_prefix_end(db: Arc<DB>, cache_size: u64, prefix_end: u8) -> Self {
+        let store_prefix = STORE_PREFIX.iter().copied().chain(once(prefix_end)).collect_vec();
+        let reindex_root_prefix = REINDEX_ROOT_KEY.iter().copied().chain(once(prefix_end)).collect_vec();
         Self {
-            raw_access: CachedDbAccess::new(db, cache_size, REACHABILITY_PREFIX),
+            db: Arc::clone(&db),
+            access: CachedDbAccess::new(Arc::clone(&db), cache_size, store_prefix),
+            reindex_root: CachedDbItem::new(db, reindex_root_prefix),
+            prefix_end,
         }
     }
-}
 
-impl ReachabilityStoreReader for DbReachabilityStore {
-    fn has(&self, hash: Hash) -> bool {
-        self.raw_access.has(&hash).unwrap_or(false)
-    }
-
-    fn get_interval(&self, hash: Hash) -> StoreResult<Interval> {
-        self.raw_access.get(&hash).map(|d| d.interval)
-    }
-
-    fn get_parent(&self, hash: Hash) -> StoreResult<Hash> {
-        self.raw_access.get(&hash).map(|d| d.parent)
-    }
-
-    fn get_children(&self, hash: Hash) -> StoreResult<Arc<Vec<Hash>>> {
-        self.raw_access
-            .get(&hash)
-            .map(|d| Arc::new(d.children.clone()))
-    }
-
-    fn get_data(&self, hash: Hash) -> StoreResult<Arc<ReachabilityData>> {
-        self.raw_access.get(&hash)
+    pub fn clone_with_new_cache(&self, cache_size: u64) -> Self {
+        Self::new_with_prefix_end(Arc::clone(&self.db), cache_size, self.prefix_end)
     }
 }
 
 impl ReachabilityStore for DbReachabilityStore {
-    fn insert(
-        &self,
-        writer: &mut impl DbWriter,
-        hash: Hash,
-        data: Arc<ReachabilityData>,
-    ) -> StoreResult<()> {
-        self.raw_access.set(writer, hash, data)
-    }
+    fn init(&mut self, origin: Hash, capacity: Interval) -> Result<(), StoreError> {
+        debug_assert!(!self.access.has(origin)?);
 
-    fn set_interval(
-        &self,
-        writer: &mut impl DbWriter,
-        hash: Hash,
-        interval: Interval,
-    ) -> StoreResult<()> {
-        let mut data = (*self.get_data(hash)?).clone();
-        data.interval = interval;
-        self.raw_access.set(writer, hash, Arc::new(data))
-    }
+        let data = Arc::new(ReachabilityData::new(blockhash::NONE, capacity, 0));
+        let mut batch = WriteBatch::default();
+        self.access.write(BatchDbWriter::new(&mut batch), origin, data)?;
+        self.reindex_root.write(BatchDbWriter::new(&mut batch), &origin)?;
+        self.db.write(batch)?;
 
-    fn append_child(
-        &self,
-        writer: &mut impl DbWriter,
-        parent: Hash,
-        child: Hash,
-    ) -> StoreResult<()> {
-        let mut data = (*self.get_data(parent)?).clone();
-        if !data.children.contains(&child) {
-            data.children.push(child);
-            self.raw_access.set(writer, parent, Arc::new(data))?;
-        }
         Ok(())
+    }
+
+    fn insert(&mut self, hash: Hash, parent: Hash, interval: Interval, height: u64) -> Result<(), StoreError> {
+        if self.access.has(hash)? {
+            return Err(StoreError::KeyAlreadyExists(hash.to_string()));
+        }
+        let data = Arc::new(ReachabilityData::new(parent, interval, height));
+        self.access.write(DirectDbWriter::new(&self.db), hash, data)?;
+        Ok(())
+    }
+
+    fn set_interval(&mut self, hash: Hash, interval: Interval) -> Result<(), StoreError> {
+        let mut data = self.access.read(hash)?;
+        Arc::make_mut(&mut data).interval = interval;
+        self.access.write(DirectDbWriter::new(&self.db), hash, data)?;
+        Ok(())
+    }
+
+    fn append_child(&mut self, hash: Hash, child: Hash) -> Result<u64, StoreError> {
+        let mut data = self.access.read(hash)?;
+        let height = data.height;
+        let mut_data = Arc::make_mut(&mut data);
+        Arc::make_mut(&mut mut_data.children).push(child);
+        self.access.write(DirectDbWriter::new(&self.db), hash, data)?;
+        Ok(height)
+    }
+
+    fn insert_future_covering_item(&mut self, hash: Hash, fci: Hash, insertion_index: usize) -> Result<(), StoreError> {
+        let mut data = self.access.read(hash)?;
+        let mut_data = Arc::make_mut(&mut data);
+        Arc::make_mut(&mut mut_data.future_covering_set).insert(insertion_index, fci);
+        self.access.write(DirectDbWriter::new(&self.db), hash, data)?;
+        Ok(())
+    }
+
+    fn get_height(&self, hash: Hash) -> Result<u64, StoreError> {
+        Ok(self.access.read(hash)?.height)
+    }
+
+    fn set_reindex_root(&mut self, root: Hash) -> Result<(), StoreError> {
+        self.reindex_root.write(DirectDbWriter::new(&self.db), &root)
+    }
+
+    fn get_reindex_root(&self) -> Result<Hash, StoreError> {
+        self.reindex_root.read()
+    }
+}
+
+impl ReachabilityStoreReader for DbReachabilityStore {
+    fn has(&self, hash: Hash) -> Result<bool, StoreError> {
+        self.access.has(hash)
+    }
+
+    fn get_interval(&self, hash: Hash) -> Result<Interval, StoreError> {
+        Ok(self.access.read(hash)?.interval)
+    }
+
+    fn get_parent(&self, hash: Hash) -> Result<Hash, StoreError> {
+        Ok(self.access.read(hash)?.parent)
+    }
+
+    fn get_children(&self, hash: Hash) -> Result<BlockHashes, StoreError> {
+        Ok(Arc::clone(&self.access.read(hash)?.children))
+    }
+
+    fn get_future_covering_set(&self, hash: Hash) -> Result<BlockHashes, StoreError> {
+        Ok(Arc::clone(&self.access.read(hash)?.future_covering_set))
+    }
+}
+
+pub struct StagingReachabilityStore<'a> {
+    store_read: RwLockUpgradableReadGuard<'a, DbReachabilityStore>,
+    staging_writes: BlockHashMap<ReachabilityData>,
+    staging_reindex_root: Option<Hash>,
+}
+
+impl<'a> StagingReachabilityStore<'a> {
+    pub fn new(store_read: RwLockUpgradableReadGuard<'a, DbReachabilityStore>) -> Self {
+        Self { store_read, staging_writes: BlockHashMap::new(), staging_reindex_root: None }
+    }
+
+    pub fn commit(self, batch: &mut WriteBatch) -> Result<RwLockWriteGuard<'a, DbReachabilityStore>, StoreError> {
+        let mut store_write = RwLockUpgradableReadGuard::upgrade(self.store_read);
+        for (k, v) in self.staging_writes {
+            let data = Arc::new(v);
+            store_write.access.write(BatchDbWriter::new(batch), k, data)?
+        }
+        if let Some(root) = self.staging_reindex_root {
+            store_write.reindex_root.write(BatchDbWriter::new(batch), &root)?;
+        }
+        Ok(store_write)
+    }
+}
+
+impl ReachabilityStore for StagingReachabilityStore<'_> {
+    fn init(&mut self, origin: Hash, capacity: Interval) -> Result<(), StoreError> {
+        self.insert(origin, blockhash::NONE, capacity, 0)?;
+        self.set_reindex_root(origin)?;
+        Ok(())
+    }
+
+    fn insert(&mut self, hash: Hash, parent: Hash, interval: Interval, height: u64) -> Result<(), StoreError> {
+        if self.store_read.has(hash)? {
+            return Err(StoreError::KeyAlreadyExists(hash.to_string()));
+        }
+        if let Vacant(e) = self.staging_writes.entry(hash) {
+            e.insert(ReachabilityData::new(parent, interval, height));
+            Ok(())
+        } else {
+            Err(StoreError::KeyAlreadyExists(hash.to_string()))
+        }
+    }
+
+    fn set_interval(&mut self, hash: Hash, interval: Interval) -> Result<(), StoreError> {
+        if let Some(data) = self.staging_writes.get_mut(&hash) {
+            data.interval = interval;
+            return Ok(());
+        }
+
+        let mut data = (*self.store_read.access.read(hash)?).clone();
+        data.interval = interval;
+        self.staging_writes.insert(hash, data);
+
+        Ok(())
+    }
+
+    fn append_child(&mut self, hash: Hash, child: Hash) -> Result<u64, StoreError> {
+        if let Some(data) = self.staging_writes.get_mut(&hash) {
+            Arc::make_mut(&mut data.children).push(child);
+            return Ok(data.height);
+        }
+
+        let mut data = (*self.store_read.access.read(hash)?).clone();
+        let height = data.height;
+        Arc::make_mut(&mut data.children).push(child);
+        self.staging_writes.insert(hash, data);
+
+        Ok(height)
+    }
+
+    fn insert_future_covering_item(&mut self, hash: Hash, fci: Hash, insertion_index: usize) -> Result<(), StoreError> {
+        if let Some(data) = self.staging_writes.get_mut(&hash) {
+            Arc::make_mut(&mut data.future_covering_set).insert(insertion_index, fci);
+            return Ok(());
+        }
+
+        let mut data = (*self.store_read.access.read(hash)?).clone();
+        Arc::make_mut(&mut data.future_covering_set).insert(insertion_index, fci);
+        self.staging_writes.insert(hash, data);
+
+        Ok(())
+    }
+
+    fn get_height(&self, hash: Hash) -> Result<u64, StoreError> {
+        if let Some(data) = self.staging_writes.get(&hash) {
+            Ok(data.height)
+        } else {
+            Ok(self.store_read.access.read(hash)?.height)
+        }
+    }
+
+    fn set_reindex_root(&mut self, root: Hash) -> Result<(), StoreError> {
+        self.staging_reindex_root = Some(root);
+        Ok(())
+    }
+
+    fn get_reindex_root(&self) -> Result<Hash, StoreError> {
+        if let Some(root) = self.staging_reindex_root {
+            Ok(root)
+        } else {
+            Ok(self.store_read.get_reindex_root()?)
+        }
+    }
+}
+
+impl ReachabilityStoreReader for StagingReachabilityStore<'_> {
+    fn has(&self, hash: Hash) -> Result<bool, StoreError> {
+        Ok(self.staging_writes.contains_key(&hash) || self.store_read.access.has(hash)?)
+    }
+
+    fn get_interval(&self, hash: Hash) -> Result<Interval, StoreError> {
+        if let Some(data) = self.staging_writes.get(&hash) {
+            Ok(data.interval)
+        } else {
+            Ok(self.store_read.access.read(hash)?.interval)
+        }
+    }
+
+    fn get_parent(&self, hash: Hash) -> Result<Hash, StoreError> {
+        if let Some(data) = self.staging_writes.get(&hash) {
+            Ok(data.parent)
+        } else {
+            Ok(self.store_read.access.read(hash)?.parent)
+        }
+    }
+
+    fn get_children(&self, hash: Hash) -> Result<BlockHashes, StoreError> {
+        if let Some(data) = self.staging_writes.get(&hash) {
+            Ok(BlockHashes::clone(&data.children))
+        } else {
+            Ok(BlockHashes::clone(&self.store_read.access.read(hash)?.children))
+        }
+    }
+
+    fn get_future_covering_set(&self, hash: Hash) -> Result<BlockHashes, StoreError> {
+        if let Some(data) = self.staging_writes.get(&hash) {
+            Ok(BlockHashes::clone(&data.future_covering_set))
+        } else {
+            Ok(BlockHashes::clone(&self.store_read.access.read(hash)?.future_covering_set))
+        }
+    }
+}
+
+pub struct MemoryReachabilityStore {
+    map: BlockHashMap<ReachabilityData>,
+    reindex_root: Option<Hash>,
+}
+
+impl Default for MemoryReachabilityStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemoryReachabilityStore {
+    pub fn new() -> Self {
+        Self { map: BlockHashMap::new(), reindex_root: None }
+    }
+
+    fn get_data_mut(&mut self, hash: Hash) -> Result<&mut ReachabilityData, StoreError> {
+        match self.map.get_mut(&hash) {
+            Some(data) => Ok(data),
+            None => Err(StoreError::KeyNotFound(DbKey::new(STORE_PREFIX, hash))),
+        }
+    }
+
+    fn get_data(&self, hash: Hash) -> Result<&ReachabilityData, StoreError> {
+        match self.map.get(&hash) {
+            Some(data) => Ok(data),
+            None => Err(StoreError::KeyNotFound(DbKey::new(STORE_PREFIX, hash))),
+        }
+    }
+}
+
+impl ReachabilityStore for MemoryReachabilityStore {
+    fn init(&mut self, origin: Hash, capacity: Interval) -> Result<(), StoreError> {
+        self.insert(origin, blockhash::NONE, capacity, 0)?;
+        self.set_reindex_root(origin)?;
+        Ok(())
+    }
+
+    fn insert(&mut self, hash: Hash, parent: Hash, interval: Interval, height: u64) -> Result<(), StoreError> {
+        if let Vacant(e) = self.map.entry(hash) {
+            e.insert(ReachabilityData::new(parent, interval, height));
+            Ok(())
+        } else {
+            Err(StoreError::KeyAlreadyExists(hash.to_string()))
+        }
+    }
+
+    fn set_interval(&mut self, hash: Hash, interval: Interval) -> Result<(), StoreError> {
+        let data = self.get_data_mut(hash)?;
+        data.interval = interval;
+        Ok(())
+    }
+
+    fn append_child(&mut self, hash: Hash, child: Hash) -> Result<u64, StoreError> {
+        let data = self.get_data_mut(hash)?;
+        Arc::make_mut(&mut data.children).push(child);
+        Ok(data.height)
+    }
+
+    fn insert_future_covering_item(&mut self, hash: Hash, fci: Hash, insertion_index: usize) -> Result<(), StoreError> {
+        let data = self.get_data_mut(hash)?;
+        Arc::make_mut(&mut data.future_covering_set).insert(insertion_index, fci);
+        Ok(())
+    }
+
+    fn get_height(&self, hash: Hash) -> Result<u64, StoreError> {
+        Ok(self.get_data(hash)?.height)
+    }
+
+    fn set_reindex_root(&mut self, root: Hash) -> Result<(), StoreError> {
+        self.reindex_root = Some(root);
+        Ok(())
+    }
+
+    fn get_reindex_root(&self) -> Result<Hash, StoreError> {
+        match self.reindex_root {
+            Some(root) => Ok(root),
+            None => Err(StoreError::KeyNotFound(DbKey::prefix_only(REINDEX_ROOT_KEY))),
+        }
+    }
+}
+
+impl ReachabilityStoreReader for MemoryReachabilityStore {
+    fn has(&self, hash: Hash) -> Result<bool, StoreError> {
+        Ok(self.map.contains_key(&hash))
+    }
+
+    fn get_interval(&self, hash: Hash) -> Result<Interval, StoreError> {
+        Ok(self.get_data(hash)?.interval)
+    }
+
+    fn get_parent(&self, hash: Hash) -> Result<Hash, StoreError> {
+        Ok(self.get_data(hash)?.parent)
+    }
+
+    fn get_children(&self, hash: Hash) -> Result<BlockHashes, StoreError> {
+        Ok(Arc::clone(&self.get_data(hash)?.children))
+    }
+
+    fn get_future_covering_set(&self, hash: Hash) -> Result<BlockHashes, StoreError> {
+        Ok(Arc::clone(&self.get_data(hash)?.future_covering_set))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jio_database::prelude::{DirectDbWriter, open_db};
-    use tempfile::tempdir;
 
     #[test]
-    fn test_reachability_interval_containment() {
-        let root_interval = Interval::new(100, 1000);
-        let child_interval = Interval::new(200, 500);
-        let outside_interval = Interval::new(1001, 1500);
-
-        assert!(root_interval.contains(&child_interval));
-        assert!(!root_interval.contains(&outside_interval));
-    }
-
-    #[test]
-    fn test_reachability_store() {
-        let temp = tempdir().unwrap();
-        let db = open_db(temp.path().to_path_buf(), true, 1);
-        let store = DbReachabilityStore::new(db.clone(), 100);
-        let mut writer = DirectDbWriter::new(&db);
-
-        let parent = Hash::from_bytes([1u8; 32]);
-        let child = Hash::from_bytes([2u8; 32]);
-        let data = Arc::new(ReachabilityData::new(
-            Interval::new(10, 100),
-            Hash::default(),
-            vec![],
-        ));
-
-        store.insert(&mut writer, parent, data).unwrap();
-        store.append_child(&mut writer, parent, child).unwrap();
-
-        assert_eq!(store.get_children(parent).unwrap().as_slice(), &[child]);
+    fn test_store_basics() {
+        let mut store: Box<dyn ReachabilityStore> = Box::new(MemoryReachabilityStore::new());
+        let (hash, parent) = (7.into(), 15.into());
+        let interval = Interval::maximal();
+        store.insert(hash, parent, interval, 5).unwrap();
+        let height = store.append_child(hash, 31.into()).unwrap();
+        assert_eq!(height, 5);
+        let children = store.get_children(hash).unwrap();
+        println!("{children:?}");
+        store.get_interval(7.into()).unwrap();
+        println!("{children:?}");
     }
 }

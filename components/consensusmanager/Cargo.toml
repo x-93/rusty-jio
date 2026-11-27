@@ -1,0 +1,12 @@
+[package]
+name = "jio-consensusmanager"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+jio-consensus-core = { workspace = true }
+jio-database = { workspace = true }
+parking_lot = { workspace = true }
+arc-swap = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }

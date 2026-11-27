@@ -4,6 +4,7 @@
 
 pub mod script_public_key;
 pub use script_public_key::{ScriptPublicKey, ScriptPublicKeyVersion, ScriptVec};
+pub use smallvec::smallvec as scriptvec;
 
 use crate::subnets::SubnetworkId;
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -15,6 +16,9 @@ use std::sync::Arc;
 
 /// Canonical transaction identifier (computed without signature scripts).
 pub type TransactionId = Hash;
+
+/// Transaction index type (for input/output indexing).
+pub type TransactionIndexType = u32;
 
 /// A reference to a specific output of a previous transaction.
 #[derive(
@@ -237,5 +241,211 @@ impl MemSizeEstimator for Transaction {
 impl MemSizeEstimator for UtxoEntry {
     fn estimate_mem_bytes(&self) -> usize {
         size_of::<Self>() + self.script_public_key.estimate_mem_bytes()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MutableTransaction {
+    pub tx: Arc<Transaction>,
+    pub entries: Vec<Option<UtxoEntry>>,
+    pub calculated_fee: Option<u64>,
+    pub calculated_mass: Option<u64>,
+}
+
+impl MutableTransaction {
+    pub fn new(tx: Transaction) -> Self {
+        let entries = vec![None; tx.inputs.len()];
+        Self {
+            tx: Arc::new(tx),
+            entries,
+            calculated_fee: None,
+            calculated_mass: None,
+        }
+    }
+
+    pub fn from_tx(tx: Arc<Transaction>) -> Self {
+        let entries = vec![None; tx.inputs.len()];
+        Self {
+            tx,
+            entries,
+            calculated_fee: None,
+            calculated_mass: None,
+        }
+    }
+
+    pub fn id(&self) -> TransactionId {
+        self.tx.id()
+    }
+
+    pub fn with_entries(tx: Transaction, entries: Vec<UtxoEntry>) -> Self {
+        Self {
+            tx: Arc::new(tx),
+            entries: entries.into_iter().map(Some).collect(),
+            calculated_fee: None,
+            calculated_mass: None,
+        }
+    }
+
+    pub fn as_verifiable(&self) -> &Self {
+        self
+    }
+}
+
+pub trait VerifiableTransaction: jio_txscript::TxScriptContext {
+    fn tx(&self) -> &Transaction;
+    fn id(&self) -> TransactionId {
+        self.tx().id()
+    }
+    fn inputs(&self) -> &[TransactionInput] {
+        &self.tx().inputs
+    }
+    fn outputs(&self) -> &[TransactionOutput] {
+        &self.tx().outputs
+    }
+    fn populated_inputs<'a>(&'a self) -> Box<dyn Iterator<Item = (&'a TransactionInput, &'a UtxoEntry)> + 'a>;
+    fn entries<'a>(&'a self) -> Box<dyn Iterator<Item = &'a UtxoEntry> + 'a>;
+}
+
+impl<T: VerifiableTransaction + ?Sized> VerifiableTransaction for &T {
+    fn tx(&self) -> &Transaction {
+        (**self).tx()
+    }
+    fn id(&self) -> TransactionId {
+        (**self).id()
+    }
+    fn inputs(&self) -> &[TransactionInput] {
+        (**self).inputs()
+    }
+    fn outputs(&self) -> &[TransactionOutput] {
+        (**self).outputs()
+    }
+    fn populated_inputs<'a>(&'a self) -> Box<dyn Iterator<Item = (&'a TransactionInput, &'a UtxoEntry)> + 'a> {
+        (**self).populated_inputs()
+    }
+    fn entries<'a>(&'a self) -> Box<dyn Iterator<Item = &'a UtxoEntry> + 'a> {
+        (**self).entries()
+    }
+}
+
+impl VerifiableTransaction for MutableTransaction {
+    fn tx(&self) -> &Transaction {
+        &self.tx
+    }
+    fn populated_inputs<'a>(&'a self) -> Box<dyn Iterator<Item = (&'a TransactionInput, &'a UtxoEntry)> + 'a> {
+        Box::new(
+            self.tx
+                .inputs
+                .iter()
+                .zip(self.entries.iter())
+                .filter_map(|(i, e)| e.as_ref().map(|entry| (i, entry))),
+        )
+    }
+    fn entries<'a>(&'a self) -> Box<dyn Iterator<Item = &'a UtxoEntry> + 'a> {
+        Box::new(self.entries.iter().filter_map(|e| e.as_ref()))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PopulatedTransaction<'a> {
+    pub tx: &'a Transaction,
+    pub entries: Vec<UtxoEntry>,
+}
+
+impl<'a> PopulatedTransaction<'a> {
+    pub fn new(tx: &'a Transaction, entries: Vec<UtxoEntry>) -> Self {
+        Self { tx, entries }
+    }
+}
+
+impl<'a> VerifiableTransaction for PopulatedTransaction<'a> {
+    fn tx(&self) -> &Transaction {
+        self.tx
+    }
+    fn populated_inputs<'b>(&'b self) -> Box<dyn Iterator<Item = (&'b TransactionInput, &'b UtxoEntry)> + 'b> {
+        Box::new(self.tx.inputs.iter().zip(self.entries.iter()))
+    }
+    fn entries<'b>(&'b self) -> Box<dyn Iterator<Item = &'b UtxoEntry> + 'b> {
+        Box::new(self.entries.iter())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ValidatedTransaction<'a> {
+    pub tx: &'a Transaction,
+    pub entries: Vec<UtxoEntry>,
+    pub calculated_fee: u64,
+}
+
+impl<'a> ValidatedTransaction<'a> {
+    pub fn new_coinbase(tx: &'a Transaction) -> Self {
+        Self {
+            tx,
+            entries: Vec::new(),
+            calculated_fee: 0,
+        }
+    }
+
+    pub fn new(populated_tx: PopulatedTransaction<'a>, calculated_fee: u64) -> Self {
+        Self {
+            tx: populated_tx.tx,
+            entries: populated_tx.entries,
+            calculated_fee,
+        }
+    }
+
+    pub fn id(&self) -> TransactionId {
+        self.tx.id()
+    }
+}
+
+impl<'a> VerifiableTransaction for ValidatedTransaction<'a> {
+    fn tx(&self) -> &Transaction {
+        self.tx
+    }
+    fn populated_inputs<'b>(&'b self) -> Box<dyn Iterator<Item = (&'b TransactionInput, &'b UtxoEntry)> + 'b> {
+        Box::new(self.tx.inputs.iter().zip(self.entries.iter()))
+    }
+    fn entries<'b>(&'b self) -> Box<dyn Iterator<Item = &'b UtxoEntry> + 'b> {
+        Box::new(self.entries.iter())
+    }
+}
+
+impl jio_txscript::ExtractScriptData for TransactionInput {
+    fn extract_signature_script(&self) -> &[u8] {
+        &self.signature_script
+    }
+}
+
+impl jio_txscript::ExtractScriptPubKey for UtxoEntry {
+    fn extract_script_pub_key(&self) -> &[u8] {
+        self.script_public_key.script()
+    }
+}
+
+impl<'a> jio_txscript::TxScriptContext for PopulatedTransaction<'a> {
+    fn compute_schnorr_sighash(&self, input_idx: usize, hash_type: u8) -> jio_hashes::Hash {
+        crate::sign::calc_schnorr_signature_hash(self.tx, input_idx, crate::sign::SigHashType::from_bits(hash_type))
+    }
+    fn compute_ecdsa_sighash(&self, input_idx: usize, hash_type: u8) -> jio_hashes::Hash {
+        crate::sign::calc_ecdsa_signature_hash(self.tx, input_idx, crate::sign::SigHashType::from_bits(hash_type))
+    }
+}
+
+impl<'a> jio_txscript::TxScriptContext for ValidatedTransaction<'a> {
+    fn compute_schnorr_sighash(&self, input_idx: usize, hash_type: u8) -> jio_hashes::Hash {
+        crate::sign::calc_schnorr_signature_hash(self.tx, input_idx, crate::sign::SigHashType::from_bits(hash_type))
+    }
+    fn compute_ecdsa_sighash(&self, input_idx: usize, hash_type: u8) -> jio_hashes::Hash {
+        crate::sign::calc_ecdsa_signature_hash(self.tx, input_idx, crate::sign::SigHashType::from_bits(hash_type))
+    }
+}
+
+
+impl jio_txscript::TxScriptContext for MutableTransaction {
+    fn compute_schnorr_sighash(&self, input_idx: usize, hash_type: u8) -> jio_hashes::Hash {
+        crate::sign::calc_schnorr_signature_hash(&self.tx, input_idx, crate::sign::SigHashType::from_bits(hash_type))
+    }
+    fn compute_ecdsa_sighash(&self, input_idx: usize, hash_type: u8) -> jio_hashes::Hash {
+        crate::sign::calc_ecdsa_signature_hash(&self.tx, input_idx, crate::sign::SigHashType::from_bits(hash_type))
     }
 }

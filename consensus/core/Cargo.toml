@@ -10,6 +10,7 @@ jio-addresses = { path = "../../crypto/addresses" }
 jio-merkle    = { path = "../../crypto/merkle" }
 jio-muhash    = { path = "../../crypto/muhash" }
 jio-txscript  = { path = "../../crypto/txscript" }
+jio-txscript-errors = { path = "../../crypto/txscript/errors" }
 jio-pow       = { path = "../pow" }
 jio-utils     = { path = "../../utils" }
 serde         = { workspace = true }
@@ -17,7 +18,9 @@ borsh         = { workspace = true }
 smallvec      = { workspace = true }
 thiserror     = { workspace = true }
 log           = { workspace = true }
+secp256k1     = { workspace = true }
 faster-hex    = { workspace = true }
+futures-util  = { workspace = true }
 
 [dev-dependencies]
 serde_json    = { workspace = true }

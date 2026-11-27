@@ -1,73 +1,78 @@
-use jio_database::prelude::{CachedDbAccess, DB, DatabaseStorePrefixes, DbWriter, StoreResult};
-use jio_hashes::Hash;
 use std::sync::Arc;
 
-pub const DEPTH_PREFIX: &[u8] = DatabaseStorePrefixes::BlockDepth.as_ref();
+use jio_consensus_core::BlockHasher;
+use jio_database::prelude::StoreError;
+use jio_database::prelude::DB;
+use jio_database::prelude::{BatchDbWriter, CachedDbAccess, DirectDbWriter};
+use jio_hashes::Hash;
+use rocksdb::WriteBatch;
+use serde::{Deserialize, Serialize};
 
 pub trait DepthStoreReader {
-    fn has(&self, hash: Hash) -> bool;
-    fn get_merge_depth_root(&self, hash: Hash) -> StoreResult<Hash>;
-    fn get_finality_point(&self, hash: Hash) -> StoreResult<Hash>;
+    fn merge_depth_root(&self, hash: Hash) -> Result<Hash, StoreError>;
+    fn finality_point(&self, hash: Hash) -> Result<Hash, StoreError>;
 }
 
 pub trait DepthStore: DepthStoreReader {
-    fn set_merge_depth_root(
-        &self,
-        writer: &mut impl DbWriter,
-        hash: Hash,
-        root: Hash,
-    ) -> StoreResult<()>;
-    fn set_finality_point(
-        &self,
-        writer: &mut impl DbWriter,
-        hash: Hash,
-        point: Hash,
-    ) -> StoreResult<()>;
+    // This is append only
+    fn insert(&self, hash: Hash, merge_depth_root: Hash, finality_point: Hash) -> Result<(), StoreError>;
 }
 
+const STORE_PREFIX: &[u8] = b"block-at-depth";
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct BlockDepthInfo {
+    merge_depth_root: Hash,
+    finality_point: Hash,
+}
+
+/// A DB + cache implementation of `DepthStore` trait, with concurrency support.
 #[derive(Clone)]
 pub struct DbDepthStore {
-    raw_access: CachedDbAccess<Hash, Hash>,
+    db: Arc<DB>,
+    access: CachedDbAccess<Hash, BlockDepthInfo, BlockHasher>,
 }
 
 impl DbDepthStore {
     pub fn new(db: Arc<DB>, cache_size: u64) -> Self {
-        Self {
-            raw_access: CachedDbAccess::new(db, cache_size, DEPTH_PREFIX),
+        Self { db: Arc::clone(&db), access: CachedDbAccess::new(db, cache_size, STORE_PREFIX.to_vec()) }
+    }
+
+    pub fn clone_with_new_cache(&self, cache_size: u64) -> Self {
+        Self::new(Arc::clone(&self.db), cache_size)
+    }
+
+    pub fn insert_batch(
+        &self,
+        batch: &mut WriteBatch,
+        hash: Hash,
+        merge_depth_root: Hash,
+        finality_point: Hash,
+    ) -> Result<(), StoreError> {
+        if self.access.has(hash)? {
+            return Err(StoreError::KeyAlreadyExists(hash.to_string()));
         }
+        self.access.write(BatchDbWriter::new(batch), hash, BlockDepthInfo { merge_depth_root, finality_point })?;
+        Ok(())
     }
 }
 
 impl DepthStoreReader for DbDepthStore {
-    fn has(&self, hash: Hash) -> bool {
-        self.raw_access.has(&hash).unwrap_or(false)
+    fn merge_depth_root(&self, hash: Hash) -> Result<Hash, StoreError> {
+        Ok(self.access.read(hash)?.merge_depth_root)
     }
 
-    fn get_merge_depth_root(&self, hash: Hash) -> StoreResult<Hash> {
-        self.raw_access.get(&hash)
-    }
-
-    fn get_finality_point(&self, hash: Hash) -> StoreResult<Hash> {
-        self.raw_access.get(&hash)
+    fn finality_point(&self, hash: Hash) -> Result<Hash, StoreError> {
+        Ok(self.access.read(hash)?.finality_point)
     }
 }
 
 impl DepthStore for DbDepthStore {
-    fn set_merge_depth_root(
-        &self,
-        writer: &mut impl DbWriter,
-        hash: Hash,
-        root: Hash,
-    ) -> StoreResult<()> {
-        self.raw_access.set(writer, hash, root)
-    }
-
-    fn set_finality_point(
-        &self,
-        writer: &mut impl DbWriter,
-        hash: Hash,
-        point: Hash,
-    ) -> StoreResult<()> {
-        self.raw_access.set(writer, hash, point)
+    fn insert(&self, hash: Hash, merge_depth_root: Hash, finality_point: Hash) -> Result<(), StoreError> {
+        if self.access.has(hash)? {
+            return Err(StoreError::KeyAlreadyExists(hash.to_string()));
+        }
+        self.access.write(DirectDbWriter::new(&self.db), hash, BlockDepthInfo { merge_depth_root, finality_point })?;
+        Ok(())
     }
 }

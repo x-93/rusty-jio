@@ -4,17 +4,7 @@ use enum_primitive_derive::Primitive;
 /// the [`DatabaseStorePrefixes`] enum we make sure it is not used as a prefix as well
 pub const SEPARATOR: u8 = u8::MAX;
 
-const LOOKUP_BYTES: [[u8; 1]; 256] = {
-    let mut arr = [[0u8; 1]; 256];
-    let mut i = 0;
-    while i < 256 {
-        arr[i] = [i as u8];
-        i += 1;
-    }
-    arr
-};
-
-#[derive(Primitive, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Primitive, Debug, Clone, Copy)]
 #[repr(u8)]
 pub enum DatabaseStorePrefixes {
     // ---- Consensus ----
@@ -46,7 +36,6 @@ pub enum DatabaseStorePrefixes {
     UtxoMultisets = 26,
     VirtualUtxoset = 27,
     VirtualState = 28,
-    DaaScore = 29,
 
     // ---- Decomposed reachability stores ----
     ReachabilityTreeChildren = 30,
@@ -70,13 +59,6 @@ pub enum DatabaseStorePrefixes {
     Separator = SEPARATOR,
 }
 
-impl DatabaseStorePrefixes {
-    #[inline(always)]
-    pub const fn as_ref(&self) -> &'static [u8] {
-        &LOOKUP_BYTES[*self as usize]
-    }
-}
-
 impl From<DatabaseStorePrefixes> for Vec<u8> {
     fn from(value: DatabaseStorePrefixes) -> Self {
         [value as u8].to_vec()
@@ -90,9 +72,9 @@ impl From<DatabaseStorePrefixes> for u8 {
 }
 
 impl AsRef<[u8]> for DatabaseStorePrefixes {
-    #[inline(always)]
     fn as_ref(&self) -> &[u8] {
-        self.as_ref()
+        // SAFETY: enum has repr(u8)
+        std::slice::from_ref(unsafe { &*(self as *const Self as *const u8) })
     }
 }
 

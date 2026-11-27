@@ -26,6 +26,35 @@ pub fn apply_diff_to_muhash(muhash: &mut MuHash, diff: &UtxoDiff) {
     }
 }
 
+pub trait MuHashExtensions {
+    fn add_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry);
+    fn remove_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry);
+    fn add_transaction<'a>(&mut self, tx: &crate::tx::ValidatedTransaction<'a>, daa_score: u64);
+}
+
+impl MuHashExtensions for MuHash {
+    fn add_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry) {
+        let bytes = serialize_utxo_for_muhash(outpoint, entry);
+        self.add_element(&bytes);
+    }
+
+    fn remove_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry) {
+        let bytes = serialize_utxo_for_muhash(outpoint, entry);
+        self.remove_element(&bytes);
+    }
+
+    fn add_transaction<'a>(&mut self, tx: &crate::tx::ValidatedTransaction<'a>, daa_score: u64) {
+        for (input, entry) in tx.tx.inputs.iter().zip(tx.entries.iter()) {
+            self.remove_utxo(&input.previous_outpoint, entry);
+        }
+        for (i, output) in tx.tx.outputs.iter().enumerate() {
+            let outpoint = TransactionOutpoint::new(tx.id(), i as u32);
+            let entry = UtxoEntry::new(output.value, output.script_public_key.clone(), daa_score, tx.tx.is_coinbase());
+            self.add_utxo(&outpoint, &entry);
+        }
+    }
+}
+
 /// Finalizes a MuHash to produce a 32-byte UTXO commitment hash.
 pub fn finalize_muhash(muhash: &mut MuHash) -> Hash {
     muhash.finalize()

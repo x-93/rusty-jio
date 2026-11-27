@@ -2,7 +2,16 @@ use crate::tx::{Transaction, TransactionId};
 use jio_hashes::Hash;
 use jio_merkle::calc_merkle_root;
 
-/// Computes the hash Merkle root of all transactions in a block.
+/// Computes the hash Merkle root from an iterator of transaction references.
+pub fn calc_hash_merkle_root<'a, I>(transactions: I) -> Hash
+where
+    I: IntoIterator<Item = &'a Transaction>,
+{
+    let hashes: Vec<Hash> = transactions.into_iter().map(|tx| tx.hash()).collect();
+    calc_merkle_root(&hashes)
+}
+
+/// Computes the hash Merkle root of all transactions in a block slice.
 pub fn calc_block_hash_merkle_root(transactions: &[Transaction]) -> Hash {
     let hashes: Vec<Hash> = transactions.iter().map(|tx| tx.hash()).collect();
     calc_merkle_root(&hashes)

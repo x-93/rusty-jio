@@ -12,13 +12,20 @@ jio-core = { path = "../core" }
 jio-pow = { path = "pow" }
 jio-utils = { path = "../utils" }
 jio-txscript = { path = "../crypto/txscript" }
+jio-txscript-errors = { path = "../crypto/txscript/errors" }
 jio-muhash = { path = "../crypto/muhash" }
+jio-merkle = { path = "../crypto/merkle" }
+jio-consensus-notify = { path = "notify" }
+jio-notify = { path = "../notify" }
+jio-consensusmanager = { path = "../components/consensusmanager" }
 
 serde = { workspace = true }
 borsh = { workspace = true }
 bincode = { workspace = true }
 smallvec = { workspace = true }
 parking_lot = { workspace = true }
+arc-swap = { workspace = true }
+rocksdb = { workspace = true }
 rayon = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
@@ -26,6 +33,12 @@ faster-hex = { workspace = true }
 itertools = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
+futures-util = { workspace = true }
+crossbeam-channel = { workspace = true }
+async-channel = { workspace = true }
+tempfile = { workspace = true }
+indexmap = { workspace = true }
+rand = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

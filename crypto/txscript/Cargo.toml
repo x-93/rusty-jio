@@ -11,4 +11,7 @@ serde         = { workspace = true }
 borsh         = { workspace = true }
 smallvec      = { workspace = true }
 thiserror     = { workspace = true }
+jio-txscript-errors = { path = "errors" }
+parking_lot   = { workspace = true }
+indexmap      = { workspace = true }
 

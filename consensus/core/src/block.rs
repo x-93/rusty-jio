@@ -6,10 +6,11 @@ use crate::{
 };
 use jio_hashes::Hash;
 use jio_utils::mem_size::MemSizeEstimator;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// A mutable block structure where header and transactions within can still be mutated.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MutableBlock {
     pub header: Header,
     pub transactions: Vec<Transaction>,
@@ -35,7 +36,7 @@ impl MutableBlock {
 /// A block structure where the inner header and transactions are wrapped by Arcs for
 /// cheap cloning and for cross-thread safety and immutability. Note: no need to wrap
 /// this struct with an additional Arc.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Block {
     pub header: Arc<Header>,
     pub transactions: Arc<Vec<Transaction>>,
@@ -149,18 +150,15 @@ impl BlockTemplate {
         miner_data: MinerData,
         coinbase_has_red_reward: bool,
         selected_parent_timestamp: u64,
-        selected_parent_daa_score: u64,
-        selected_parent_hash: Hash,
-        calculated_fees: Vec<u64>,
     ) -> Self {
         Self {
             block,
             miner_data,
             coinbase_has_red_reward,
             selected_parent_timestamp,
-            selected_parent_daa_score,
-            selected_parent_hash,
-            calculated_fees,
+            selected_parent_daa_score: 0,
+            selected_parent_hash: Hash::from_bytes([0u8; 32]),
+            calculated_fees: Vec::new(),
         }
     }
 

@@ -1,0 +1,16 @@
+[package]
+name = "jio-consensus-notify"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+jio-consensus-core = { workspace = true }
+jio-notify = { workspace = true }
+jio-hashes = { workspace = true }
+async-channel = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+borsh = { workspace = true }
+log = { workspace = true }

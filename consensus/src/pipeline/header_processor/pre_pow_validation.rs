@@ -1,84 +1,63 @@
-use consensus_core::errors::block::{BlockProcessResult, RuleError};
-use consensus_core::header::Header;
+use super::*;
+use crate::errors::{BlockProcessResult, RuleError};
+use crate::model::services::reachability::ReachabilityService;
+use jio_consensus_core::header::Header;
+use std::sync::Arc;
 
-/// Validates header fields that can be verified prior to proof-of-work checking.
-pub fn validate_pre_pow(
-    header: &Header,
-    current_time_ms: u64,
-    timestamp_deviation_tolerance_ms: u64,
-    is_genesis: bool,
-) -> BlockProcessResult<()> {
-    // 1. Ensure block timestamp is not too far in the future
-    let max_allowed_time = current_time_ms.saturating_add(timestamp_deviation_tolerance_ms);
-    if header.timestamp > max_allowed_time {
-        return Err(RuleError::TimeTooMuchInTheFuture(header.timestamp));
+impl HeaderProcessor {
+    pub(super) fn pre_pow_validation(
+        self: &Arc<HeaderProcessor>,
+        ctx: &mut HeaderProcessingContext,
+        header: &Header,
+    ) -> BlockProcessResult<()> {
+        if header.hash == self.genesis.hash {
+            return Ok(());
+        }
+
+        self.check_pruning_violation(ctx)?;
+        self.check_difficulty_and_daa_score(ctx, header)?;
+        Ok(())
     }
 
-    // 2. Non-genesis blocks must specify at least one parent
-    if !is_genesis && (header.parents_by_level.is_empty() || header.parents_by_level[0].is_empty())
-    {
-        return Err(RuleError::NoParents);
+    fn check_pruning_violation(self: &Arc<HeaderProcessor>, ctx: &mut HeaderProcessingContext) -> BlockProcessResult<()> {
+        let non_pruned_parents = ctx.get_non_pruned_parents();
+        if non_pruned_parents.is_empty() {
+            return Ok(());
+        }
+
+        // We check that the new block is in the future of the pruning point by verifying that at least
+        // one of its parents is in the pruning point future (or the pruning point itself). Otherwise,
+        // the Prunality proof implies that the block can be discarded.
+        if !self.reachability_service.is_dag_ancestor_of_any(ctx.pruning_point(), &mut non_pruned_parents.iter().copied()) {
+            return Err(RuleError::PruningViolation(ctx.pruning_point()));
+        }
+        Ok(())
     }
 
-    Ok(())
-}
+    fn check_difficulty_and_daa_score(
+        self: &Arc<HeaderProcessor>,
+        ctx: &mut HeaderProcessingContext,
+        header: &Header,
+    ) -> BlockProcessResult<()> {
+        let ghostdag_data = ctx.get_ghostdag_data().unwrap();
+        let window = self.dag_traversal_manager.block_window(&ghostdag_data, self.difficulty_window_size)?;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use consensus_core::BlueWorkType;
-    use jio_hashes::Hash;
+        let (daa_score, mergeset_non_daa) = self
+            .difficulty_manager
+            .calc_daa_score_and_non_daa_mergeset_blocks(&mut window.iter().map(|item| item.0.hash), &ghostdag_data);
 
-    #[test]
-    fn test_pre_pow_future_timestamp_rejected() {
-        let header = Header::new_finalized(
-            1,
-            vec![vec![Hash::default()]],
-            Hash::default(),
-            Hash::default(),
-            Hash::default(),
-            20_000,
-            0x1e7fffff,
-            0,
-            0,
-            BlueWorkType::ZERO,
-            0,
-            Hash::default(),
-        );
+        if daa_score != header.daa_score {
+            return Err(RuleError::UnexpectedHeaderDaaScore(daa_score, header.daa_score));
+        }
 
-        // Current time 10_000 with 5_000 tolerance -> max allowed is 15_000. Header at 20_000 is rejected!
-        assert_eq!(
-            validate_pre_pow(&header, 10_000, 5_000, false),
-            Err(RuleError::TimeTooMuchInTheFuture(20_000))
-        );
+        ctx.mergeset_non_daa = Some(mergeset_non_daa);
 
-        // Within tolerance -> allowed
-        assert!(validate_pre_pow(&header, 16_000, 5_000, false).is_ok());
-    }
+        let expected_bits = self.difficulty_manager.calculate_difficulty_bits(&window);
+        if header.bits != expected_bits {
+            return Err(RuleError::UnexpectedDifficulty(header.bits, expected_bits));
+        }
 
-    #[test]
-    fn test_pre_pow_no_parents_rejected() {
-        let header = Header::new_finalized(
-            1,
-            vec![],
-            Hash::default(),
-            Hash::default(),
-            Hash::default(),
-            10_000,
-            0x1e7fffff,
-            0,
-            0,
-            BlueWorkType::ZERO,
-            0,
-            Hash::default(),
-        );
-
-        assert_eq!(
-            validate_pre_pow(&header, 10_000, 5_000, false),
-            Err(RuleError::NoParents)
-        );
-
-        // Genesis is exempt from parent requirement
-        assert!(validate_pre_pow(&header, 10_000, 5_000, true).is_ok());
+        ctx.block_window_for_difficulty = Some(window);
+        Ok(())
     }
 }

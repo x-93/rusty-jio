@@ -6,19 +6,75 @@ pub use args::*;
 pub use counters::*;
 pub use stats::*;
 
+use crate::acceptance_data::AcceptanceData;
 use crate::block::{Block, BlockTemplate};
+use crate::blockstatus::BlockStatus;
 use crate::coinbase::MinerData;
-use crate::errors::BlockProcessResult;
+use crate::errors::coinbase::CoinbaseResult;
+use crate::errors::consensus::ConsensusResult;
+use crate::errors::pruning::{PruningImportError, PruningImportResult};
+use crate::errors::tx::TxResult;
+use crate::errors::{BlockProcessResult, RuleError};
+use crate::header::Header;
+use crate::pruning::{PruningPointProof, PruningPointsList};
+use crate::sync_info::SyncInfo;
+use crate::trusted::{ExternalGhostdagData, TrustedBlock, TrustedGhostdagData, TrustedHeader};
+use crate::tx::{MutableTransaction, Transaction, TransactionOutpoint, UtxoEntry};
+use crate::{BlockHashSet, ChainPath};
+use futures_util::future::BoxFuture;
 use jio_hashes::Hash;
+use jio_muhash::MuHash;
+use std::sync::Arc;
 
 /// The primary consensus service trait exposed to other node subsystems.
 pub trait ConsensusApi: Send + Sync {
-    /// Validates and inserts a new block into the BlockDAG.
-    fn validate_and_insert_block(&self, block: Block) -> BlockProcessResult<()>;
-
-    /// Builds a new block template for miners given miner coinbase data.
-    fn build_block_template(&self, miner_data: MinerData) -> BlockProcessResult<BlockTemplate>;
-
-    /// Returns the current selected parent (sink) of the DAG.
+    fn build_block_template(&self, miner_data: MinerData, txs: Vec<Transaction>) -> Result<BlockTemplate, RuleError>;
+    fn validate_and_insert_block(&self, block: Block, update_virtual: bool) -> BoxFuture<'static, BlockProcessResult<BlockStatus>>;
+    fn validate_and_insert_trusted_block(&self, tb: TrustedBlock) -> BoxFuture<'static, BlockProcessResult<BlockStatus>>;
+    fn validate_mempool_transaction_and_populate(&self, transaction: &mut MutableTransaction) -> TxResult<()>;
+    fn calculate_transaction_mass(&self, transaction: &Transaction) -> u64;
+    fn get_virtual_daa_score(&self) -> u64;
+    fn get_virtual_bits(&self) -> u32;
+    fn get_virtual_past_median_time(&self) -> u64;
+    fn get_virtual_merge_depth_root(&self) -> Option<Hash>;
     fn get_sink(&self) -> Hash;
+    fn get_sink_timestamp(&self) -> u64;
+    fn get_sync_info(&self) -> SyncInfo;
+    fn is_nearly_synced(&self) -> bool;
+    fn get_virtual_chain_from_block(&self, hash: Hash) -> ConsensusResult<ChainPath>;
+    fn get_virtual_parents(&self) -> BlockHashSet;
+    fn get_virtual_utxos(&self, from_outpoint: Option<TransactionOutpoint>, chunk_size: usize, skip_first: bool) -> Vec<(TransactionOutpoint, UtxoEntry)>;
+    fn get_tips(&self) -> Vec<Hash>;
+    fn get_pruning_point_utxos(&self, expected_pruning_point: Hash, from_outpoint: Option<TransactionOutpoint>, chunk_size: usize, skip_first: bool) -> ConsensusResult<Vec<(TransactionOutpoint, UtxoEntry)>>;
+    fn modify_coinbase_payload(&self, payload: Vec<u8>, miner_data: &MinerData) -> CoinbaseResult<Vec<u8>>;
+    fn validate_pruning_proof(&self, proof: &PruningPointProof) -> Result<(), PruningImportError>;
+    fn apply_pruning_proof(&self, proof: PruningPointProof, trusted_set: &[TrustedBlock]);
+    fn import_pruning_points(&self, pruning_points: PruningPointsList);
+    fn append_imported_pruning_point_utxos(&self, utxoset_chunk: &[(TransactionOutpoint, UtxoEntry)], current_multiset: &mut MuHash);
+    fn import_pruning_point_utxo_set(&self, new_pruning_point: Hash, imported_utxo_multiset: &mut MuHash) -> PruningImportResult<()>;
+    fn header_exists(&self, hash: Hash) -> bool;
+    fn is_chain_ancestor_of(&self, low: Hash, high: Hash) -> ConsensusResult<bool>;
+    fn get_hashes_between(&self, low: Hash, high: Hash, max_blocks: usize) -> ConsensusResult<(Vec<Hash>, Hash)>;
+    fn get_header(&self, hash: Hash) -> ConsensusResult<Arc<Header>>;
+    fn get_headers_selected_tip(&self) -> Hash;
+    fn get_anticone_from_pov(&self, hash: Hash, context: Hash, max_traversal_allowed: Option<u64>) -> ConsensusResult<Vec<Hash>>;
+    fn get_anticone(&self, hash: Hash) -> ConsensusResult<Vec<Hash>>;
+    fn get_pruning_point_proof(&self) -> Arc<PruningPointProof>;
+    fn create_headers_selected_chain_block_locator(&self, low: Option<Hash>, high: Option<Hash>) -> ConsensusResult<Vec<Hash>>;
+    fn pruning_point_headers(&self) -> Vec<Arc<Header>>;
+    fn get_pruning_point_anticone_and_trusted_data(&self) -> Arc<(Vec<Hash>, Vec<TrustedHeader>, Vec<TrustedGhostdagData>)>;
+    fn get_block(&self, hash: Hash) -> ConsensusResult<Block>;
+    fn get_block_even_if_header_only(&self, hash: Hash) -> ConsensusResult<Block>;
+    fn get_ghostdag_data(&self, hash: Hash) -> ConsensusResult<ExternalGhostdagData>;
+    fn get_block_children(&self, hash: Hash) -> Option<Arc<Vec<Hash>>>;
+    fn get_block_parents(&self, hash: Hash) -> Option<Arc<Vec<Hash>>>;
+    fn get_block_status(&self, hash: Hash) -> Option<BlockStatus>;
+    fn get_block_acceptance_data(&self, hash: Hash) -> ConsensusResult<Arc<AcceptanceData>>;
+    fn get_blocks_acceptance_data(&self, hashes: &[Hash]) -> ConsensusResult<Vec<Arc<AcceptanceData>>>;
+    fn is_chain_block(&self, hash: Hash) -> ConsensusResult<bool>;
+    fn get_missing_block_body_hashes(&self, high: Hash) -> ConsensusResult<Vec<Hash>>;
+    fn pruning_point(&self) -> Option<Hash>;
+    fn get_daa_window(&self, hash: Hash) -> ConsensusResult<Vec<Hash>>;
+    fn get_trusted_block_associated_ghostdag_data_block_hashes(&self, hash: Hash) -> ConsensusResult<Vec<Hash>>;
+    fn create_block_locator_from_pruning_point(&self, high: Hash, limit: usize) -> ConsensusResult<Vec<Hash>>;
 }

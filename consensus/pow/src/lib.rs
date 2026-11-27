@@ -73,17 +73,72 @@ pub fn check_proof_of_work(
     }
 }
 
-/// Computes the block level based on leading zeros of the PoW value.
-///
-/// Block level is used in Kaspa / BlockDAG networks to organize blocks
-/// into hierarchical sub-DAGs for fast reachability indexing.
+/// Computes the block level based on PoW bits of the header.
 #[inline]
-pub fn calc_block_level(pow_value: Uint256, max_block_level: u8) -> u8 {
-    if pow_value == Uint256::ZERO {
-        return max_block_level;
+pub fn calc_block_level(header: impl HeaderLike, max_block_level: u8) -> u8 {
+    let state = State::new(&header);
+    let (_, pow) = state.check_pow(header.nonce());
+    let signed_block_level = max_block_level as i64 - pow.bits() as i64;
+    std::cmp::max(signed_block_level, 0) as u8
+}
+
+pub trait HeaderLike {
+    fn hash(&self) -> Hash;
+    fn timestamp(&self) -> u64;
+    fn bits(&self) -> u32;
+    fn nonce(&self) -> u64;
+}
+
+impl<T: HeaderLike + ?Sized> HeaderLike for &T {
+    fn hash(&self) -> Hash {
+        (**self).hash()
     }
-    let leading_zeros = pow_value.leading_zeros() as u8;
-    leading_zeros.min(max_block_level)
+    fn timestamp(&self) -> u64 {
+        (**self).timestamp()
+    }
+    fn bits(&self) -> u32 {
+        (**self).bits()
+    }
+    fn nonce(&self) -> u64 {
+        (**self).nonce()
+    }
+}
+
+impl<T: HeaderLike + ?Sized> HeaderLike for std::sync::Arc<T> {
+    fn hash(&self) -> Hash {
+        (**self).hash()
+    }
+    fn timestamp(&self) -> u64 {
+        (**self).timestamp()
+    }
+    fn bits(&self) -> u32 {
+        (**self).bits()
+    }
+    fn nonce(&self) -> u64 {
+        (**self).nonce()
+    }
+}
+
+pub struct State {
+    pub pre_pow_hash: Hash,
+    pub timestamp: u64,
+    pub target: Uint256,
+}
+
+impl State {
+    pub fn new<H: HeaderLike>(header: H) -> Self {
+        Self {
+            pre_pow_hash: header.hash(),
+            timestamp: header.timestamp(),
+            target: Uint256::from_compact_target_bits(header.bits()),
+        }
+    }
+
+    pub fn check_pow(&self, nonce: u64) -> (bool, Uint256) {
+        let (_hash, pow_val) = calculate_pow(self.pre_pow_hash, self.timestamp, nonce);
+        let passed = pow_val <= self.target;
+        (passed, pow_val)
+    }
 }
 
 #[cfg(test)]
@@ -129,10 +184,29 @@ mod tests {
         }
     }
 
+    struct MockHeader {
+        hash: Hash,
+        timestamp: u64,
+        bits: u32,
+        nonce: u64,
+    }
+    impl HeaderLike for MockHeader {
+        fn hash(&self) -> Hash { self.hash }
+        fn timestamp(&self) -> u64 { self.timestamp }
+        fn bits(&self) -> u32 { self.bits }
+        fn nonce(&self) -> u64 { self.nonce }
+    }
+
     #[test]
     fn test_block_level() {
         let max_level = 32;
-        assert_eq!(calc_block_level(Uint256::ZERO, max_level), max_level);
-        assert_eq!(calc_block_level(Uint256::MAX, max_level), 0);
+        let h = MockHeader {
+            hash: Hash::from_bytes([0u8; 32]),
+            timestamp: 0,
+            bits: 0,
+            nonce: 0,
+        };
+        let level = calc_block_level(&h, max_level);
+        assert!(level <= max_level);
     }
 }

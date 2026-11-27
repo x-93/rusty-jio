@@ -9,6 +9,12 @@ pub fn unix_now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Returns the current Unix timestamp in milliseconds (alias for unix_now_ms).
+#[inline(always)]
+pub fn unix_now() -> u64 {
+    unix_now_ms()
+}
+
 /// Returns the current Unix timestamp in seconds.
 #[inline(always)]
 pub fn unix_now_sec() -> u64 {
