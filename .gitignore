@@ -1,0 +1,17 @@
+/target/
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+logs/
+.env
+.env.*
+*.tmp
+*.bak
+coverage/
+lcov.info
+criterion/
