@@ -181,7 +181,7 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
         for addr_str in req.addresses {
             let addr = jio_addresses::Address::decode(&addr_str)
                 .map_err(|e| RpcError::InvalidRequest(format!("invalid address: {e}")))?;
-            let spk = ScriptPublicKey::new(addr.version as u16, addr.payload);
+            let spk = ScriptPublicKey::new(0, addr.payload);
             let balance = idx.get_balance_by_script(&spk);
             entries.push(AddressBalanceEntry {
                 address: addr_str,

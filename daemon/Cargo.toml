@@ -1,0 +1,32 @@
+[package]
+name = "jio-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jio-addressmanager.workspace = true
+jio-connectionmanager.workspace = true
+jio-consensus.workspace = true
+jio-consensus-core.workspace = true
+jio-consensusmanager.workspace = true
+jio-core.workspace = true
+jio-database.workspace = true
+jio-hashes.workspace = true
+jio-mining.workspace = true
+jio-notify.workspace = true
+jio-perf-monitor.workspace = true
+jio-pow.workspace = true
+jio-rpc-core.workspace = true
+jio-rpc-service.workspace = true
+jio-utxoindex.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+jio-addresses.workspace = true

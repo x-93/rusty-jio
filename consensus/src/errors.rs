@@ -9,6 +9,7 @@ use jio_hashes::Hash;
 use jio_pow::matrix::PowError;
 
 use crate::pipeline::virtual_processor::errors::VirtualProcessorError;
+use crate::processes::transaction_validator::errors::TxValidationError;
 
 /// Errors produced by [`crate::ConsensusEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,8 @@ pub enum ConsensusError {
     Virtual(VirtualProcessorError),
     /// QuHash UTXO commitment update failed.
     QuHash(QuHashError),
+    /// Transaction validation failed.
+    TxValidation(TxValidationError),
 }
 
 impl fmt::Display for ConsensusError {
@@ -42,6 +45,7 @@ impl fmt::Display for ConsensusError {
             Self::DuplicateBlock(hash) => write!(f, "duplicate block: {hash}"),
             Self::Virtual(err) => write!(f, "virtual processor error: {err}"),
             Self::QuHash(err) => write!(f, "QuHash error: {err}"),
+            Self::TxValidation(err) => write!(f, "transaction validation error: {err}"),
         }
     }
 }
@@ -54,6 +58,7 @@ impl std::error::Error for ConsensusError {
             Self::Pow(err) => Some(err),
             Self::Virtual(err) => Some(err),
             Self::QuHash(err) => Some(err),
+            Self::TxValidation(err) => Some(err),
             Self::MissingParent(_) | Self::InvalidPow | Self::DuplicateBlock(_) => None,
         }
     }
@@ -86,5 +91,11 @@ impl From<VirtualProcessorError> for ConsensusError {
 impl From<QuHashError> for ConsensusError {
     fn from(value: QuHashError) -> Self {
         Self::QuHash(value)
+    }
+}
+
+impl From<TxValidationError> for ConsensusError {
+    fn from(value: TxValidationError) -> Self {
+        Self::TxValidation(value)
     }
 }

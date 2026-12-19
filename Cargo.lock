@@ -420,6 +420,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "jio-bip32"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
+name = "jio-cli"
+version = "0.1.0"
+dependencies = [
+ "jio-addresses",
+ "jio-bip32",
+ "jio-rpc-core",
+ "jio-wallet-core",
+ "jio-wrpc-client",
+ "jio-wrpc-server",
+ "serde_json",
+]
+
+[[package]]
 name = "jio-connectionmanager"
 version = "0.1.0"
 dependencies = [
@@ -501,6 +523,29 @@ name = "jio-core"
 version = "0.1.0"
 
 [[package]]
+name = "jio-daemon"
+version = "0.1.0"
+dependencies = [
+ "jio-addresses",
+ "jio-addressmanager",
+ "jio-connectionmanager",
+ "jio-consensus",
+ "jio-consensus-core",
+ "jio-consensusmanager",
+ "jio-core",
+ "jio-database",
+ "jio-hashes",
+ "jio-mining",
+ "jio-notify",
+ "jio-perf-monitor",
+ "jio-pow",
+ "jio-rpc-core",
+ "jio-rpc-service",
+ "jio-utxoindex",
+ "thiserror",
+]
+
+[[package]]
 name = "jio-database"
 version = "0.1.0"
 
@@ -557,6 +602,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "jio-integration-tests"
+version = "0.1.0"
+dependencies = [
+ "jio-addresses",
+ "jio-consensus-core",
+ "jio-daemon",
+ "jio-grpc-client",
+ "jio-grpc-server",
+ "jio-notify",
+ "jio-rothschild",
+ "jio-rpc-core",
+ "jio-simpa",
+ "jio-wrpc-client",
+ "jio-wrpc-server",
+]
+
+[[package]]
 name = "jio-math"
 version = "0.1.0"
 dependencies = [
@@ -570,6 +632,15 @@ name = "jio-merkle"
 version = "0.1.0"
 dependencies = [
  "jio-hashes",
+]
+
+[[package]]
+name = "jio-metrics-core"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]
@@ -611,6 +682,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "jio-perf-monitor"
+version = "0.1.0"
+dependencies = [
+ "jio-core",
+ "jio-metrics-core",
+]
+
+[[package]]
 name = "jio-pow"
 version = "0.1.0"
 dependencies = [
@@ -636,12 +715,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "jio-pskt"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "jio-consensus-core",
+ "jio-hashes",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "jio-quhash"
 version = "0.1.0"
 dependencies = [
  "borsh",
  "jio-hashes",
  "serde",
+]
+
+[[package]]
+name = "jio-rothschild"
+version = "0.1.0"
+dependencies = [
+ "jio-addresses",
+ "jio-bip32",
+ "jio-consensus-core",
+ "jio-hashes",
+ "jio-wallet-core",
 ]
 
 [[package]]
@@ -683,6 +784,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jio-simpa"
+version = "0.1.0"
+dependencies = [
+ "jio-addresses",
+ "jio-consensus-core",
+ "jio-daemon",
+ "jio-hashes",
+]
+
+[[package]]
 name = "jio-tower"
 version = "0.1.0"
 
@@ -721,6 +832,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "jio-wallet-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "borsh",
+ "jio-addresses",
+ "jio-bip32",
+ "jio-consensus-core",
+ "jio-hashes",
+ "jio-txscript",
+ "jio-wallet-keys",
+ "serde",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "jio-wallet-keys"
 version = "0.1.0"
 dependencies = [
@@ -731,6 +859,15 @@ dependencies = [
  "ml-dsa",
  "slh-dsa",
  "zeroize",
+]
+
+[[package]]
+name = "jio-wallet-native"
+version = "0.1.0"
+dependencies = [
+ "jio-addresses",
+ "jio-bip32",
+ "jio-wallet-core",
 ]
 
 [[package]]
@@ -762,6 +899,17 @@ dependencies = [
  "jio-rpc-macros",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "jiopad"
+version = "0.1.0"
+dependencies = [
+ "jio-consensus-core",
+ "jio-daemon",
+ "jio-database",
+ "jio-rpc-core",
+ "jio-wrpc-server",
 ]
 
 [[package]]

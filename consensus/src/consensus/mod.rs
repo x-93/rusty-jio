@@ -271,12 +271,7 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
             return Err(ConsensusCoreError::from(BlockError::InvalidMerkleRoot).into());
         }
         for tx in &block.transactions {
-            if let Err(_err) = validate_tx_in_isolation(tx) {
-                return Err(ConsensusCoreError::from(
-                    jio_consensus_core::errors::tx::TxError::NoInputs,
-                )
-                .into());
-            }
+            validate_tx_in_isolation(tx)?;
         }
 
         let parents = block.header.direct_parents();

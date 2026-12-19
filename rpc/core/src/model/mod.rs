@@ -154,10 +154,8 @@ pub fn make_coinbase_data(
 ) -> Result<CoinbaseData, crate::error::RpcError> {
     let addr = jio_addresses::Address::decode(pay_address)
         .map_err(|e| crate::error::RpcError::InvalidRequest(format!("invalid address: {e}")))?;
-    let script_public_key = jio_consensus_core::tx::script_public_key::ScriptPublicKey::new(
-        addr.version as u16,
-        addr.payload,
-    );
+    let script_public_key =
+        jio_consensus_core::tx::script_public_key::ScriptPublicKey::new(0, addr.payload);
     Ok(CoinbaseData {
         script_public_key,
         extra_data,

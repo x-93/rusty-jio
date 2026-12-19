@@ -1,0 +1,24 @@
+[package]
+name = "jio-integration-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+jio-addresses.workspace = true
+jio-consensus-core.workspace = true
+jio-daemon.workspace = true
+jio-grpc-client.workspace = true
+jio-grpc-server.workspace = true
+jio-notify.workspace = true
+jio-rothschild.workspace = true
+jio-rpc-core.workspace = true
+jio-simpa.workspace = true
+jio-wrpc-client.workspace = true
+jio-wrpc-server.workspace = true

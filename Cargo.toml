@@ -19,17 +19,23 @@ members = [
     "consensus/notify",
     "consensus/pow",
     "consensus/wasm",
+    "cli",
     "components/addressmanager",
     "components/connectionmanager",
     "components/consensusmanager",
+    "daemon",
     "indexes/core",
     "indexes/processor",
     "indexes/utxoindex",
+    "jiopad",
+    "metrics/core",
+    "metrics/perf_monitor",
     "mining",
     "mining/errors",
     "notify",
     "protocol/flows",
     "protocol/p2p",
+    "rothschild",
     "rpc/core",
     "rpc/grpc/client",
     "rpc/grpc/core",
@@ -39,7 +45,13 @@ members = [
     "rpc/wrpc/client",
     "rpc/wrpc/proxy",
     "rpc/wrpc/server",
+    "simpa",
+    "testing/integration",
+    "wallet/bip32",
+    "wallet/core",
     "wallet/keys",
+    "wallet/native",
+    "wallet/pskt",
 ]
 exclude = [
     "math/fuzz",
@@ -94,6 +106,15 @@ jio-grpc-client = { path = "rpc/grpc/client" }
 jio-wrpc-server = { path = "rpc/wrpc/server" }
 jio-wrpc-client = { path = "rpc/wrpc/client" }
 jio-wrpc-proxy = { path = "rpc/wrpc/proxy" }
+jio-metrics-core = { path = "metrics/core" }
+jio-perf-monitor = { path = "metrics/perf_monitor" }
+jio-daemon = { path = "daemon" }
+jio-bip32 = { path = "wallet/bip32" }
+jio-wallet-core = { path = "wallet/core" }
+jio-pskt = { path = "wallet/pskt" }
+jio-cli = { path = "cli" }
+jio-simpa = { path = "simpa" }
+jio-rothschild = { path = "rothschild" }
 
 # External dependencies
 blake3 = "1.8"
