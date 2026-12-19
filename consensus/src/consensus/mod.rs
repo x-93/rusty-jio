@@ -334,6 +334,35 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
         Ok(self.headers.has(*hash)?)
     }
 
+    /// Returns the header for `hash` if stored.
+    pub fn get_header(&self, hash: Hash) -> Result<Option<Header>, ConsensusError> {
+        Ok(self.headers.get_header(hash)?)
+    }
+
+    /// Returns the full block for `hash` if both header and transactions are stored.
+    pub fn get_block(&self, hash: Hash) -> Result<Option<Block>, ConsensusError> {
+        let Some(header) = self.headers.get_header(hash)? else {
+            return Ok(None);
+        };
+        let txs = self.block_txs.get(hash)?.unwrap_or_default();
+        Ok(Some(Block::new(header, txs)))
+    }
+
+    /// Returns the current BlockDAG tips.
+    pub fn get_tips(&self) -> Result<Vec<Hash>, ConsensusError> {
+        Ok(self.tips.get()?)
+    }
+
+    /// Returns the current virtual state.
+    pub fn get_virtual_state(&self) -> Result<Option<VirtualState>, ConsensusError> {
+        Ok(self.virtual_state.get()?)
+    }
+
+    /// Returns the block status for `hash`, if any.
+    pub fn get_block_status(&self, hash: Hash) -> Result<Option<BlockStatus>, ConsensusError> {
+        Ok(self.statuses.get(hash)?)
+    }
+
     /// Returns the underlying key-value store handle.
     pub fn raw_store(&self) -> &Arc<S> {
         &self.store

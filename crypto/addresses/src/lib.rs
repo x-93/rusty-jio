@@ -68,6 +68,38 @@ impl Address {
         bech32::encode(self.prefix.as_str(), &data)
     }
 
+    /// Parses an encoded address string (`<hrp>:<hex_version_and_payload>`).
+    pub fn decode(encoded: &str) -> Result<Self, String> {
+        let (hrp, hex_part) = encoded
+            .split_once(':')
+            .ok_or_else(|| "missing ':' prefix separator".to_string())?;
+        let prefix = match hrp {
+            "jio" => Prefix::Mainnet,
+            "jiotest" => Prefix::Testnet,
+            other => return Err(format!("unknown address prefix: {other}")),
+        };
+        if hex_part.len() < 2 || hex_part.len() % 2 != 0 {
+            return Err("invalid address hex payload length".to_string());
+        }
+        let mut bytes = Vec::with_capacity(hex_part.len() / 2);
+        for i in (0..hex_part.len()).step_by(2) {
+            let byte = u8::from_str_radix(&hex_part[i..i + 2], 16)
+                .map_err(|e| format!("invalid hex byte: {e}"))?;
+            bytes.push(byte);
+        }
+        let version = match bytes[0] {
+            0x00 => Version::PubKey,
+            0x02 => Version::PubKeyHashPQ,
+            0x08 => Version::ScriptHash,
+            other => return Err(format!("unknown address version: {other:#x}")),
+        };
+        Ok(Self {
+            prefix,
+            version,
+            payload: bytes[1..].to_vec(),
+        })
+    }
+
     /// Returns the 32-byte commitment hash if `payload` is 32 bytes.
     pub fn commitment_hash(&self) -> Option<Hash> {
         let bytes: [u8; 32] = self.payload.as_slice().try_into().ok()?;

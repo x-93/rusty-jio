@@ -1,0 +1,115 @@
+//! Coordinates active consensus instances, index updates, and notifications.
+
+pub mod batch;
+pub mod session;
+
+use std::sync::Arc;
+
+use jio_consensus::consensus::ConsensusEngine;
+use jio_consensus::errors::ConsensusError;
+use jio_consensus_core::block::Block;
+use jio_consensus_core::blockstatus::BlockStatus;
+use jio_consensus_core::config::params::NetworkParams;
+use jio_consensus_core::header::Header;
+use jio_consensus_notify::notification::Notification;
+use jio_database::KeyValueStore;
+use jio_hashes::Hash;
+use jio_index_processor::IndexProcessor;
+use jio_notify::notifier::NotificationHub;
+use jio_notify::scope::Scope;
+
+use crate::batch::ConsensusBatch;
+use crate::session::ConsensusSession;
+
+/// Top-level coordinator wrapping [`ConsensusEngine`], optional [`IndexProcessor`],
+/// and [`NotificationHub`].
+pub struct ConsensusManager<S: KeyValueStore> {
+    engine: Arc<ConsensusEngine<S>>,
+    index_processor: Option<Arc<IndexProcessor<S>>>,
+    notifier: Option<Arc<NotificationHub>>,
+}
+
+impl<S: KeyValueStore> ConsensusManager<S> {
+    pub fn new(
+        engine: Arc<ConsensusEngine<S>>,
+        index_processor: Option<Arc<IndexProcessor<S>>>,
+        notifier: Option<Arc<NotificationHub>>,
+    ) -> Self {
+        Self {
+            engine,
+            index_processor,
+            notifier,
+        }
+    }
+
+    pub fn engine(&self) -> &Arc<ConsensusEngine<S>> {
+        &self.engine
+    }
+
+    pub fn session(&self) -> ConsensusSession<S> {
+        ConsensusSession::new(Arc::clone(&self.engine))
+    }
+
+    pub fn batch(&self) -> ConsensusBatch<'_, S> {
+        ConsensusBatch::new(self)
+    }
+
+    pub fn submit_block(&self, block: &Block) -> Result<Hash, ConsensusError> {
+        let hash = self.engine.submit_block(block)?;
+        if let Some(ref _idx) = self.index_processor {
+            // Index processor syncs UTXO changes when virtual state advances.
+        }
+        if let Some(ref hub) = self.notifier {
+            let note = Notification::BlockAdded { hash };
+            hub.notify(&Scope::BlockAdded, note.clone());
+            hub.notify(&Scope::VirtualDaaScoreChanged, note);
+        }
+        Ok(hash)
+    }
+
+    pub fn has_block(&self, hash: &Hash) -> Result<bool, ConsensusError> {
+        self.engine.has_block(hash)
+    }
+
+    pub fn get_header(&self, hash: Hash) -> Result<Option<Header>, ConsensusError> {
+        self.engine.get_header(hash)
+    }
+
+    pub fn get_block(&self, hash: Hash) -> Result<Option<Block>, ConsensusError> {
+        self.engine.get_block(hash)
+    }
+
+    pub fn get_tips(&self) -> Result<Vec<Hash>, ConsensusError> {
+        self.engine.get_tips()
+    }
+
+    pub fn get_block_status(&self, hash: Hash) -> Result<Option<BlockStatus>, ConsensusError> {
+        self.engine.get_block_status(hash)
+    }
+
+    pub fn params(&self) -> &NetworkParams {
+        self.engine.params()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jio_consensus_core::config::params::NetworkParams;
+    use jio_consensus_core::network::{NetworkId, NetworkType};
+    use jio_database::MemoryStore;
+
+    #[test]
+    fn consensus_manager_exposes_genesis_and_session() {
+        let params = NetworkParams::from_network(NetworkId::new(NetworkType::Devnet));
+        let genesis = params.genesis.hash;
+        let engine = Arc::new(ConsensusEngine::new(params, MemoryStore::default()).unwrap());
+        let hub = Arc::new(NotificationHub::new());
+        let (_id, rx) = hub.subscribe(Scope::BlockAdded, 16);
+        let mgr = ConsensusManager::new(engine, None, Some(hub));
+
+        assert!(mgr.has_block(&genesis).unwrap());
+        assert_eq!(mgr.get_tips().unwrap(), vec![genesis]);
+        assert!(rx.try_recv().is_err());
+    }
+}

@@ -409,6 +409,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "jio-addressmanager"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "jio-core",
+ "jio-database",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "jio-connectionmanager"
+version = "0.1.0"
+dependencies = [
+ "jio-addressmanager",
+ "jio-core",
+ "jio-database",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "jio-consensus"
 version = "0.1.0"
 dependencies = [
@@ -462,12 +484,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "jio-consensusmanager"
+version = "0.1.0"
+dependencies = [
+ "jio-consensus",
+ "jio-consensus-core",
+ "jio-consensus-notify",
+ "jio-database",
+ "jio-hashes",
+ "jio-index-processor",
+ "jio-notify",
+]
+
+[[package]]
 name = "jio-core"
 version = "0.1.0"
 
 [[package]]
 name = "jio-database"
 version = "0.1.0"
+
+[[package]]
+name = "jio-grpc-client"
+version = "0.1.0"
+dependencies = [
+ "jio-grpc-core",
+ "jio-rpc-core",
+]
+
+[[package]]
+name = "jio-grpc-core"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "jio-rpc-core",
+ "thiserror",
+]
+
+[[package]]
+name = "jio-grpc-server"
+version = "0.1.0"
+dependencies = [
+ "jio-grpc-core",
+ "jio-rpc-core",
+ "jio-rpc-macros",
+]
 
 [[package]]
 name = "jio-hashes"
@@ -538,6 +599,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "jio-p2p"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "jio-consensus-core",
+ "jio-hashes",
+ "jio-utils",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "jio-pow"
 version = "0.1.0"
 dependencies = [
@@ -547,10 +620,66 @@ dependencies = [
 ]
 
 [[package]]
+name = "jio-protocol-flows"
+version = "0.1.0"
+dependencies = [
+ "jio-addressmanager",
+ "jio-consensus",
+ "jio-consensus-core",
+ "jio-consensusmanager",
+ "jio-core",
+ "jio-database",
+ "jio-hashes",
+ "jio-mining",
+ "jio-p2p",
+ "thiserror",
+]
+
+[[package]]
 name = "jio-quhash"
 version = "0.1.0"
 dependencies = [
+ "borsh",
  "jio-hashes",
+ "serde",
+]
+
+[[package]]
+name = "jio-rpc-core"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "jio-addresses",
+ "jio-consensus-core",
+ "jio-hashes",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "jio-rpc-macros"
+version = "0.1.0"
+dependencies = [
+ "jio-rpc-core",
+]
+
+[[package]]
+name = "jio-rpc-service"
+version = "0.1.0"
+dependencies = [
+ "jio-addresses",
+ "jio-addressmanager",
+ "jio-connectionmanager",
+ "jio-consensus",
+ "jio-consensus-core",
+ "jio-consensusmanager",
+ "jio-core",
+ "jio-database",
+ "jio-index-core",
+ "jio-mining",
+ "jio-notify",
+ "jio-rpc-core",
+ "jio-utxoindex",
 ]
 
 [[package]]
@@ -602,6 +731,37 @@ dependencies = [
  "ml-dsa",
  "slh-dsa",
  "zeroize",
+]
+
+[[package]]
+name = "jio-wrpc-client"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "jio-rpc-core",
+ "jio-wrpc-server",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "jio-wrpc-proxy"
+version = "0.1.0"
+dependencies = [
+ "jio-grpc-client",
+ "jio-rpc-core",
+ "jio-wrpc-server",
+]
+
+[[package]]
+name = "jio-wrpc-server"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "jio-rpc-core",
+ "jio-rpc-macros",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

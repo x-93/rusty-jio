@@ -87,6 +87,27 @@ impl Mempool {
         }
     }
 
+    /// Returns `true` if `id` is currently in the mempool.
+    pub fn contains(&self, id: &TransactionId) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    /// Returns the [`MempoolEntry`] for `id`, if present.
+    pub fn get(&self, id: &TransactionId) -> Option<&MempoolEntry> {
+        self.entries.get(id)
+    }
+
+    /// Returns all entries sorted by descending fee rate.
+    pub fn prioritized_entries(&self) -> Vec<(TransactionId, &MempoolEntry)> {
+        let mut sorted: Vec<(TransactionId, &MempoolEntry)> = self
+            .entries
+            .iter()
+            .map(|(id, entry)| (*id, entry))
+            .collect();
+        sorted.sort_by(|a, b| b.1.fee_rate.cmp(&a.1.fee_rate).then_with(|| a.0.cmp(&b.0)));
+        sorted
+    }
+
     /// Selects highest-fee-rate transactions fitting within `mass_budget`, returning `(txs, total_fees)`.
     pub fn select_transactions(&self, mass_budget: u64) -> (Vec<Transaction>, u64) {
         let mut sorted: Vec<&MempoolEntry> = self.entries.values().collect();

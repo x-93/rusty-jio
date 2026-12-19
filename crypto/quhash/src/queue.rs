@@ -8,9 +8,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
+use borsh::{BorshDeserialize, BorshSerialize};
 use jio_hashes::{
     Hash, Hasher, HasherBase, QuHashChainHash, QuHashElementHash, QuHashFinalizeHash,
 };
+use serde::{Deserialize, Serialize};
 
 /// Maximum queue-head inspections performed per deletion to preserve $O(1)$ worst-case cost.
 const MAX_CLEANUP_INSPECTIONS: usize = 6;
@@ -46,7 +48,9 @@ impl fmt::Display for QuHashError {
 impl std::error::Error for QuHashError {}
 
 /// Single slot inside the authenticated [`QuHash`] FIFO queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize,
+)]
 pub struct QueueSlot {
     /// Monotonic sequence number assigned when pushed to the tail.
     pub seq: u64,
@@ -57,7 +61,7 @@ pub struct QueueSlot {
 }
 
 /// Serializable IBD snapshot of the authenticated queue window.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub struct QuHashSnapshot {
     /// Rolling chain digest right before `slots.front()`.
     pub head_hash: Hash,

@@ -1,0 +1,18 @@
+[package]
+name = "jio-connectionmanager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jio-addressmanager.workspace = true
+jio-core.workspace = true
+jio-database.workspace = true
+serde.workspace = true
+thiserror.workspace = true

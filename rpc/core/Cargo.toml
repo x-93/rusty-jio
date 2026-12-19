@@ -1,0 +1,19 @@
+[package]
+name = "jio-rpc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+borsh.workspace = true
+jio-addresses.workspace = true
+jio-consensus-core.workspace = true
+jio-hashes.workspace = true
+serde.workspace = true
+thiserror.workspace = true

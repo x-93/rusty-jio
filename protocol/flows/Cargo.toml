@@ -1,0 +1,23 @@
+[package]
+name = "jio-protocol-flows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jio-addressmanager.workspace = true
+jio-consensus.workspace = true
+jio-consensus-core.workspace = true
+jio-consensusmanager.workspace = true
+jio-core.workspace = true
+jio-database.workspace = true
+jio-hashes.workspace = true
+jio-mining.workspace = true
+jio-p2p.workspace = true
+thiserror.workspace = true

@@ -19,12 +19,26 @@ members = [
     "consensus/notify",
     "consensus/pow",
     "consensus/wasm",
+    "components/addressmanager",
+    "components/connectionmanager",
+    "components/consensusmanager",
     "indexes/core",
     "indexes/processor",
     "indexes/utxoindex",
     "mining",
     "mining/errors",
     "notify",
+    "protocol/flows",
+    "protocol/p2p",
+    "rpc/core",
+    "rpc/grpc/client",
+    "rpc/grpc/core",
+    "rpc/grpc/server",
+    "rpc/macros",
+    "rpc/service",
+    "rpc/wrpc/client",
+    "rpc/wrpc/proxy",
+    "rpc/wrpc/server",
     "wallet/keys",
 ]
 exclude = [
@@ -66,6 +80,20 @@ jio-utxoindex = { path = "indexes/utxoindex" }
 jio-index-processor = { path = "indexes/processor" }
 jio-mining-errors = { path = "mining/errors" }
 jio-mining = { path = "mining" }
+jio-addressmanager = { path = "components/addressmanager" }
+jio-connectionmanager = { path = "components/connectionmanager" }
+jio-consensusmanager = { path = "components/consensusmanager" }
+jio-p2p = { path = "protocol/p2p" }
+jio-protocol-flows = { path = "protocol/flows" }
+jio-rpc-core = { path = "rpc/core" }
+jio-rpc-macros = { path = "rpc/macros" }
+jio-rpc-service = { path = "rpc/service" }
+jio-grpc-core = { path = "rpc/grpc/core" }
+jio-grpc-server = { path = "rpc/grpc/server" }
+jio-grpc-client = { path = "rpc/grpc/client" }
+jio-wrpc-server = { path = "rpc/wrpc/server" }
+jio-wrpc-client = { path = "rpc/wrpc/client" }
+jio-wrpc-proxy = { path = "rpc/wrpc/proxy" }
 
 # External dependencies
 blake3 = "1.8"
@@ -76,6 +104,7 @@ ml-dsa = { version = "0.1", features = ["zeroize"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 slh-dsa = { version = "0.2", features = ["zeroize"] }
+thiserror = "2.0"
 zeroize = { version = "1.9", features = ["derive"] }
 
 [workspace.lints.rust]
