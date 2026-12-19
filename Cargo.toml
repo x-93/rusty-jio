@@ -3,11 +3,33 @@ resolver = "3"
 members = [
     "core",
     "utils",
+    "utils/alloc",
+    "utils/tower",
     "math",
-    "crypto",
+    "crypto/addresses",
+    "crypto/hashes",
+    "crypto/merkle",
+    "crypto/quhash",
+    "crypto/txscript",
+    "crypto/txscript/errors",
     "database",
     "consensus",
+    "consensus/client",
     "consensus/core",
+    "consensus/notify",
+    "consensus/pow",
+    "consensus/wasm",
+    "indexes/core",
+    "indexes/processor",
+    "indexes/utxoindex",
+    "mining",
+    "mining/errors",
+    "notify",
+    "wallet/keys",
+]
+exclude = [
+    "math/fuzz",
+    "crypto/quhash/fuzz",
 ]
 
 [workspace.package]
@@ -19,13 +41,42 @@ repository = "https://github.com/x-93/rusty-jio"
 rust-version = "1.85"
 
 [workspace.dependencies]
-jiopad-core = { path = "core" }
-jiopad-utils = { path = "utils" }
-jiopad-math = { path = "math" }
-jiopad-crypto = { path = "crypto" }
-jiopad-database = { path = "database" }
-jiopad-consensus = { path = "consensus" }
-jiopad-consensus-core = { path = "consensus/core" }
+jio-core = { path = "core" }
+jio-utils = { path = "utils" }
+jio-utils-alloc = { path = "utils/alloc" }
+jio-tower = { path = "utils/tower" }
+jio-math = { path = "math" }
+jio-addresses = { path = "crypto/addresses" }
+jio-hashes = { path = "crypto/hashes" }
+jio-merkle = { path = "crypto/merkle" }
+jio-quhash = { path = "crypto/quhash" }
+jio-txscript = { path = "crypto/txscript" }
+jio-txscript-errors = { path = "crypto/txscript/errors" }
+jio-database = { path = "database" }
+jio-consensus = { path = "consensus" }
+jio-consensus-client = { path = "consensus/client" }
+jio-consensus-core = { path = "consensus/core" }
+jio-consensus-notify = { path = "consensus/notify" }
+jio-pow = { path = "consensus/pow" }
+jio-consensus-wasm = { path = "consensus/wasm" }
+jio-wallet-keys = { path = "wallet/keys" }
+jio-notify = { path = "notify" }
+jio-index-core = { path = "indexes/core" }
+jio-utxoindex = { path = "indexes/utxoindex" }
+jio-index-processor = { path = "indexes/processor" }
+jio-mining-errors = { path = "mining/errors" }
+jio-mining = { path = "mining" }
+
+# External dependencies
+blake3 = "1.8"
+borsh = { version = "1.9", features = ["derive", "unstable__schema"] }
+faster-hex = "0.10"
+k256 = { version = "0.14", features = ["schnorr"] }
+ml-dsa = { version = "0.1", features = ["zeroize"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+slh-dsa = { version = "0.2", features = ["zeroize"] }
+zeroize = { version = "1.9", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

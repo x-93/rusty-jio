@@ -1,0 +1,17 @@
+[package]
+name = "jio-pow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Proof-of-work verification and matrix helpers for rusty-jio"
+
+[dependencies]
+jio-consensus-core.workspace = true
+jio-hashes.workspace = true
+jio-math.workspace = true
+
+[lints]
+workspace = true

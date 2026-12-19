@@ -1,0 +1,21 @@
+[package]
+name = "jio-wallet-keys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Post-quantum and hybrid wallet key derivation, secret zeroization, and signing for rusty-jio"
+
+[dependencies]
+jio-addresses.workspace = true
+jio-hashes.workspace = true
+jio-txscript.workspace = true
+k256.workspace = true
+ml-dsa.workspace = true
+slh-dsa.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

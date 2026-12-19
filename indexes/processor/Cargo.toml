@@ -1,0 +1,17 @@
+[package]
+name = "jio-index-processor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Index processor syncing UTXO index with consensus updates for rusty-jio"
+
+[dependencies]
+jio-consensus-core.workspace = true
+jio-database.workspace = true
+jio-utxoindex.workspace = true
+
+[lints]
+workspace = true

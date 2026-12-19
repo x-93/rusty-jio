@@ -1,0 +1,25 @@
+[package]
+name = "jio-consensus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Consensus engine, DAG stores, validation pipeline, and GHOSTDAG processes for rusty-jio"
+
+[dependencies]
+borsh.workspace = true
+jio-consensus-core.workspace = true
+jio-consensus-notify.workspace = true
+jio-core.workspace = true
+jio-database.workspace = true
+jio-hashes.workspace = true
+jio-math.workspace = true
+jio-merkle.workspace = true
+jio-pow.workspace = true
+jio-quhash.workspace = true
+jio-txscript.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "jio-txscript-errors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Transaction script error definitions for rusty-jio"
+
+[lints]
+workspace = true

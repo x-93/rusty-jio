@@ -1,0 +1,12 @@
+[package]
+name = "jio-database"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Storage abstractions, caches, key-value backends, and batch writers for rusty-jio"
+
+[lints]
+workspace = true

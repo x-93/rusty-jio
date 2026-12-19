@@ -1,0 +1,18 @@
+[package]
+name = "jio-mining"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Mempool, fee-rate prioritization, and block template builder for rusty-jio"
+
+[dependencies]
+jio-consensus-core.workspace = true
+jio-hashes.workspace = true
+jio-merkle.workspace = true
+jio-mining-errors.workspace = true
+
+[lints]
+workspace = true

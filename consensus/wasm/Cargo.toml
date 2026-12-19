@@ -1,0 +1,15 @@
+[package]
+name = "jio-consensus-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "WASM bindings for rusty-jio consensus types"
+
+[dependencies]
+jio-consensus-core.workspace = true
+
+[lints]
+workspace = true
