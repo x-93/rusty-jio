@@ -1260,21 +1260,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jio-miner"
-version = "0.1.0"
-dependencies = [
- "jio-addresses",
- "jio-consensus-core",
- "jio-daemon",
- "jio-hashes",
- "jio-pow",
- "jio-rpc-core",
- "jio-wrpc-client",
- "jio-wrpc-server",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "jio-mining"
 version = "0.1.0"
 dependencies = [
