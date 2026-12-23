@@ -14,7 +14,7 @@ fn main() {
     };
     if args.show_help {
         println!(
-            "jiopad {}\nUsage: jiopad [--devnet|--testnet|--simnet] [--utxoindex|--no-utxoindex] [--mine] [--rpc-listen ADDR] [--p2p-listen ADDR] [--grpc-listen ADDR] [--connect ADDR]",
+            "jiopad {}\nUsage: jiopad [--devnet|--testnet|--simnet] [--utxoindex|--no-utxoindex] [--mine] [--rpc-listen ADDR] [--p2p-listen ADDR] [--grpc-listen ADDR] [--health-listen ADDR] [--connect ADDR]",
             env!("CARGO_PKG_VERSION")
         );
         return;
@@ -44,3 +44,4 @@ fn main() {
     }
     let _ = core.stop();
 }
+

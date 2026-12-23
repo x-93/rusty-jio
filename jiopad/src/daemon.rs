@@ -1,3 +1,4 @@
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::thread;
@@ -27,6 +28,69 @@ pub fn log_info(msg: &str) {
     let secs = ms / 1_000;
     let millis = ms % 1_000;
     println!("{secs}.{millis:03} [INFO] {msg}");
+}
+
+struct HttpHealthService {
+    listen_addr: SocketAddr,
+    shutdown: ShutdownSignal,
+}
+
+impl Service for HttpHealthService {
+    fn name(&self) -> &'static str {
+        "http-health"
+    }
+
+    fn start(&mut self) -> Result<(), CoreError> {
+        let listener = TcpListener::bind(self.listen_addr).map_err(|e| CoreError::ServiceFailed {
+            service: self.name().to_string(),
+            reason: e.to_string(),
+        })?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| CoreError::ServiceFailed {
+                service: self.name().to_string(),
+                reason: e.to_string(),
+            })?;
+        log_info(&format!("HTTP health listening on {}", self.listen_addr));
+
+        let shutdown = self.shutdown.clone();
+        thread::spawn(move || {
+            while !shutdown.is_triggered() {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut request = [0u8; 1024];
+                        let count = stream.read(&mut request).unwrap_or(0);
+                        let first_line = std::str::from_utf8(&request[..count])
+                            .ok()
+                            .and_then(|request| request.lines().next())
+                            .unwrap_or("");
+                        let (status, body) = if first_line.starts_with("GET /health ")
+                            || first_line.starts_with("GET / ")
+                        {
+                            ("200 OK", "{\"status\":\"ok\",\"service\":\"jiopad\"}")
+                        } else {
+                            ("404 Not Found", "{\"status\":\"not_found\"}")
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
 }
 
 struct P2pService<S: KeyValueStore + 'static> {
@@ -405,6 +469,12 @@ fn build_core_for_node<S: KeyValueStore + 'static>(
         shutdown: shutdown.clone(),
     }));
     bind_rpc(&mut core, args, &node);
+    if let Some(listen_addr) = args.health_listen {
+        core.bind_service(Box::new(HttpHealthService {
+            listen_addr,
+            shutdown: shutdown.clone(),
+        }));
+    }
     core.bind_service(Box::new(BlockEventLoggerService {
         node: Arc::clone(&node),
         shutdown: shutdown.clone(),
@@ -461,3 +531,4 @@ mod tests {
         core.stop().unwrap();
     }
 }
+
