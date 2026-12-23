@@ -1,2 +1,0 @@
-jio-graph-inspector-web
-========================

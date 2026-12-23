@@ -73,7 +73,7 @@ Available flags:
 
 ---
 
-## CLI, Wallet, Miner, Simulator & Stress Tools
+## CLI, Wallet, Simulator & Stress Tools
 
 - **Node & Wallet CLI (`jio-cli`)**:
   ```bash
@@ -113,10 +113,6 @@ Available flags:
   # Re-derive from an existing 33-word recovery phrase or 64-hex seed
   cargo run --bin jio-wallet-native -- keygen --devnet --phrase "<33-WORDS>"
   cargo run --bin jio-wallet-native -- keygen --devnet --seed <64-HEX>
-  ```
-- **DAG Miner (`jio-miner`)**:
-  ```bash
-  cargo run --bin jio-miner -- --rpc 127.0.0.1:17110 --address <MINER_ADDRESS>
   ```
 - **BlockDAG Simulator (`jio-simpa`)**:
   ```bash

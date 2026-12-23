@@ -30,7 +30,6 @@ members = [
     "jiopad",
     "metrics/core",
     "metrics/perf_monitor",
-    "miner",
     "mining",
     "mining/errors",
     "notify",
