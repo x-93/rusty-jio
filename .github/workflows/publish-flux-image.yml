@@ -13,11 +13,17 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-        with:
-          ref: main
-          fetch-depth: 0
+      - name: Download source archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" \
+            -o source.tar.gz
+          mkdir source
+          tar -xzf source.tar.gz -C source --strip-components=1
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -32,8 +38,8 @@ jobs:
       - name: Publish node image
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: deploy.dockerfile
+          context: source
+          file: source/deploy.dockerfile
           push: true
           tags: |
             ghcr.io/${{ github.repository }}:latest
