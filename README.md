@@ -2,18 +2,18 @@
 
 `rusty-jio` is a Rust implementation of the Jio BlockDAG full node, networking stack, wallet, and post-quantum cryptographic protocol.
 
-Built on Rust Edition 2024 (MSRV `1.85`) with `#![forbid(unsafe_code)]` enforced workspace-wide, `rusty-jio` combines a high-throughput BlockDAG consensus engine (GHOSTDAG + DAGKNIGHT Minimal-$k$ Majority Cluster) with post-quantum-ready cryptography (`BLAKE3`, `QuHash`, `ML-DSA-65`, and `SLH-DSA-128s`).
+Built on Rust Edition 2024 (MSRV `1.85`) with `#![forbid(unsafe_code)]` enforced workspace-wide, `rusty-jio` combines a high-throughput BlockDAG consensus engine (GHOSTDAG) with post-quantum-ready cryptography (`BLAKE3`, `QuHash`, `ML-DSA-65`, and `SLH-DSA-128s`).
 
 ---
 
 ## Key Features & Cryptographic Architecture
 
 - **BlockDAG Consensus (`consensus`, `consensus/core`)**
-  - GHOSTDAG + DAGKNIGHT adaptive Minimal-$k$ Majority Cluster block ordering.
+  - GHOSTDAG block ordering.
   - Interval-tree Reachability with automatic reindexing (`ReachabilityTree` / `ReachabilityInquirer`).
   - Dynamic DAA difficulty adjustment, past-median-time validation, non-malleable transaction IDs, $O(N)$ `SigHashReusedValues`, and KIP-0009/PQ storage mass calculation.
 - **Epoch-Seeded HeavyHash PoW (`consensus/pow`)**
-  - 4 MiB `EpochScratchpad` + rank-verified GF(16) `HeavyHash` (`State::with_epoch`), canonical compact target encoding (`target_to_compact` / `compact_to_target`), and multi-level block level calculation.
+  - 4 MiB `EpochScratchpad` + rank-verified GF(16) `HeavyHash` (`State::with_epoch`), canonical compact target encoding (`Uint256::compact_target_bits` / `Uint256::from_compact_target_bits`), and multi-level block level calculation.
 - **Post-Quantum UTXO Set Commitment (`crypto/quhash`)**
   - `QuHash` authenticated FIFO queue commitment backed by domain-separated `BLAKE3` (`QuHashElementHash`, `QuHashChainHash`, `QuHashFinalizeHash`) with worst-case $O(1)$ updates, bounded $2n$ queue length under adversarial churn, and verifiable IBD snapshots (`QuHashSnapshot`) without discrete-log assumptions.
 - **Post-Quantum Signatures & Addresses (`crypto/txscript`, `crypto/addresses`, `wallet/keys`)**
@@ -73,18 +73,50 @@ Available flags:
 
 ---
 
-## CLI, Wallet, Simulator & Stress Tools
+## CLI, Wallet, Miner, Simulator & Stress Tools
 
-- **Node CLI (`jio-cli`)**:
+- **Node & Wallet CLI (`jio-cli`)**:
   ```bash
+  # Interactive shell (REPL)
+  cargo run --bin jio-cli -- --rpc 127.0.0.1:17110
+
+  # Node & DAG queries
   cargo run --bin jio-cli -- help
   cargo run --bin jio-cli -- info
   cargo run --bin jio-cli -- dag
+  cargo run --bin jio-cli -- supply
+  cargo run --bin jio-cli -- reward
+  cargo run --bin jio-cli -- halving
+  cargo run --bin jio-cli -- fee-estimate
+  cargo run --bin jio-cli -- mempool
+  cargo run --bin jio-cli -- peers
+  cargo run --bin jio-cli -- block <BLOCK_HASH>
+  cargo run --bin jio-cli -- tx <TX_HASH>
+
+  # Wallet & transactions
   cargo run --bin jio-cli -- address
+  cargo run --bin jio-cli -- wallet create devnet.wallet mypass devnet
+  cargo run --bin jio-cli -- wallet open devnet.wallet mypass
+  cargo run --bin jio-cli -- balance <ADDRESS>
+  cargo run --bin jio-cli -- utxos <ADDRESS>
+  cargo run --bin jio-cli -- send devnet.wallet mypass <TO_ADDR> <AMOUNT_SOMPI> [FEE_SOMPI]
   ```
 - **Native Wallet (`jio-wallet-native`)**:
   ```bash
-  cargo run --bin jio-wallet-native -- keygen
+  # Generate a new random devnet wallet (outputs address, hex seed, and 33-word phrase)
+  cargo run --bin jio-wallet-native -- keygen --devnet
+
+  # Save an encrypted wallet file and unlock it later
+  cargo run --bin jio-wallet-native -- keygen --devnet --password mypass --out devnet.wallet
+  cargo run --bin jio-wallet-native -- open --wallet devnet.wallet --password mypass
+
+  # Re-derive from an existing 33-word recovery phrase or 64-hex seed
+  cargo run --bin jio-wallet-native -- keygen --devnet --phrase "<33-WORDS>"
+  cargo run --bin jio-wallet-native -- keygen --devnet --seed <64-HEX>
+  ```
+- **DAG Miner (`jio-miner`)**:
+  ```bash
+  cargo run --bin jio-miner -- --rpc 127.0.0.1:17110 --address <MINER_ADDRESS>
   ```
 - **BlockDAG Simulator (`jio-simpa`)**:
   ```bash

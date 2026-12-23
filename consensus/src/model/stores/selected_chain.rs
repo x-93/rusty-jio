@@ -1,4 +1,4 @@
-//! Selected parent chain index store.
+//! Store for the virtual selected parent chain (index <-> hash + highest index).
 
 use std::sync::Arc;
 
@@ -12,7 +12,6 @@ use crate::model::stores::{decode_borsh, encode_borsh};
 
 const HIGHEST_INDEX_KEY: &[u8] = b"highest";
 
-/// Persistent store mapping selected-chain blue indices <-> block hashes.
 #[derive(Debug)]
 pub struct DbSelectedChainStore<S: KeyValueStore> {
     by_index: DbAccess<S>,
@@ -21,7 +20,6 @@ pub struct DbSelectedChainStore<S: KeyValueStore> {
 }
 
 impl<S: KeyValueStore> DbSelectedChainStore<S> {
-    /// Creates a new [`DbSelectedChainStore`] over `store`.
     pub fn new(store: Arc<S>) -> Self {
         Self {
             by_index: DbAccess::new(
@@ -36,8 +34,7 @@ impl<S: KeyValueStore> DbSelectedChainStore<S> {
         }
     }
 
-    /// Records `hash` at selected-chain `index` and updates `highest_index`.
-    pub fn append(&self, index: u64, hash: Hash) -> Result<(), DbError> {
+    pub fn set_tip(&self, index: u64, hash: Hash) -> Result<(), DbError> {
         self.by_index
             .write(&index.to_le_bytes(), &encode_borsh(&hash)?)?;
         self.by_hash.write(hash.as_ref(), &encode_borsh(&index)?)?;
@@ -45,7 +42,6 @@ impl<S: KeyValueStore> DbSelectedChainStore<S> {
             .write(HIGHEST_INDEX_KEY, &encode_borsh(&index)?)
     }
 
-    /// Reads the block [`Hash`] at selected-chain `index`.
     pub fn get_by_index(&self, index: u64) -> Result<Option<Hash>, DbError> {
         let Some(raw) = self.by_index.read(&index.to_le_bytes())? else {
             return Ok(None);
@@ -53,7 +49,6 @@ impl<S: KeyValueStore> DbSelectedChainStore<S> {
         Ok(Some(decode_borsh(&raw)?))
     }
 
-    /// Reads the selected-chain index of `hash`, if it lies on the selected chain.
     pub fn get_by_hash(&self, hash: Hash) -> Result<Option<u64>, DbError> {
         let Some(raw) = self.by_hash.read(hash.as_ref())? else {
             return Ok(None);
@@ -61,7 +56,6 @@ impl<S: KeyValueStore> DbSelectedChainStore<S> {
         Ok(Some(decode_borsh(&raw)?))
     }
 
-    /// Returns the highest recorded selected-chain index.
     pub fn highest_index(&self) -> Result<Option<u64>, DbError> {
         let Some(raw) = self.highest.read(HIGHEST_INDEX_KEY)? else {
             return Ok(None);

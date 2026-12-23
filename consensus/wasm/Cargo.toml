@@ -10,6 +10,11 @@ description = "WASM bindings for rusty-jio consensus types"
 
 [dependencies]
 jio-consensus-core.workspace = true
+jio-hashes.workspace = true
+jio-math.workspace = true
+jio-pow.workspace = true
+jio-quhash.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

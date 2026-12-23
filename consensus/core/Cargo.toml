@@ -8,8 +8,12 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Core consensus data structures, errors, hashing, and network parameters for rusty-jio"
 
+[features]
+devnet-prealloc = []
+
 [dependencies]
 borsh.workspace = true
+jio-addresses.workspace = true
 jio-hashes.workspace = true
 jio-math.workspace = true
 jio-merkle.workspace = true

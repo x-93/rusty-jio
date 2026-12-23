@@ -10,7 +10,7 @@ use jio_consensus_core::BlockLevel;
 use jio_consensus_core::header::Header;
 use jio_hashes::Hash;
 use jio_hashes::pow_hashers::{PowMidstate, scratchpad_xof};
-use jio_math::U256;
+use jio_math::Uint256;
 
 use crate::matrix::{Matrix, PowError};
 
@@ -97,7 +97,7 @@ pub struct State {
     timestamp_ms: u64,
     scratchpad: Arc<EpochScratchpad>,
     matrix: Matrix,
-    target: U256,
+    target: Uint256,
 }
 
 impl State {
@@ -105,8 +105,15 @@ impl State {
     pub fn with_epoch(header: &Header, scratchpad: Arc<EpochScratchpad>) -> Result<Self, PowError> {
         let pre_pow_hash = header.pre_pow_hash();
         let matrix = Matrix::try_generate(pre_pow_hash.as_bytes())?;
-        let target =
-            compact_to_target(header.bits).ok_or(PowError::InvalidCompactTarget(header.bits))?;
+        let exponent = header.bits >> 24;
+        let mantissa = header.bits & 0x00ff_ffff;
+        if exponent == 0 || exponent > 32 || mantissa == 0 || (mantissa & 0x0080_0000) != 0 {
+            return Err(PowError::InvalidCompactTarget(header.bits));
+        }
+        let target = Uint256::from_compact_target_bits(header.bits);
+        if target.is_zero() {
+            return Err(PowError::InvalidCompactTarget(header.bits));
+        }
         Ok(Self {
             midstate: PowMidstate::new(&pre_pow_hash),
             timestamp_ms: header.timestamp,
@@ -133,89 +140,21 @@ impl State {
     }
 
     /// Verifies `nonce` against the decoded target, returning `(passed, pow_value)`.
-    pub fn check_pow(&self, nonce: u64) -> (bool, U256) {
+    pub fn check_pow(&self, nonce: u64) -> (bool, Uint256) {
         let pow = self.calculate_pow(nonce);
-        let value = U256::from_le_bytes(pow.as_bytes());
+        let value = Uint256::from_le_bytes(pow.as_bytes());
         (value <= self.target, value)
     }
 }
 
-/// Decodes a 32-bit compact difficulty representation (`bits`) into a [`U256`] target.
-///
-/// Format: highest 8 bits = byte length (`exponent`), lower 24 bits = mantissa.
-/// Rejects zero mantissa, negative sign bit (`0x0080_0000`), and targets overflowing 256 bits.
-pub fn compact_to_target(bits: u32) -> Option<U256> {
-    let exponent = (bits >> 24) as usize;
-    let mantissa = bits & 0x00ff_ffff;
-    if exponent == 0 || exponent > 32 || mantissa == 0 || (mantissa & 0x0080_0000) != 0 {
-        return None;
-    }
-
-    let mut bytes = [0_u8; 32];
-    if exponent <= 3 {
-        let shifted = mantissa >> (8 * (3 - exponent));
-        if shifted == 0 {
-            return None;
-        }
-        let le = shifted.to_le_bytes();
-        bytes[..exponent].copy_from_slice(&le[..exponent]);
-    } else {
-        let offset = exponent - 3;
-        bytes[offset] = (mantissa & 0xff) as u8;
-        bytes[offset + 1] = ((mantissa >> 8) & 0xff) as u8;
-        bytes[offset + 2] = ((mantissa >> 16) & 0xff) as u8;
-    }
-    Some(U256::from_le_bytes(bytes))
-}
-
-/// Encodes a [`U256`] target into canonical 32-bit compact difficulty representation (`bits`).
-///
-/// Targets exceeding the maximum representable compact target (`0x207f_ffff`) clamp to `0x207f_ffff`.
-pub fn target_to_compact(target: U256) -> u32 {
-    if target.is_zero() {
-        return 0;
-    }
-    let be = target.to_be_bytes();
-    let first_non_zero = be
-        .iter()
-        .position(|&b| b != 0)
-        .expect("non-zero U256 has a non-zero byte");
-    let mut size = 32 - first_non_zero;
-    let mut mantissa: u32 = if size <= 3 {
-        let mut val = 0_u32;
-        for &b in &be[first_non_zero..] {
-            val = (val << 8) | u32::from(b);
-        }
-        val << (8 * (3 - size))
-    } else {
-        (u32::from(be[first_non_zero]) << 16)
-            | (u32::from(be[first_non_zero + 1]) << 8)
-            | u32::from(be[first_non_zero + 2])
-    };
-
-    if (mantissa & 0x0080_0000) != 0 {
-        if size >= 32 {
-            return 0x207f_ffff;
-        }
-        mantissa >>= 8;
-        size += 1;
-    }
-    ((size as u32) << 24) | (mantissa & 0x00ff_ffff)
-}
-
-/// Returns `true` if `bits` decodes to a valid target and re-encodes identically.
-pub fn is_canonical_compact_target(bits: u32) -> bool {
-    compact_to_target(bits).is_some_and(|target| target_to_compact(target) == bits)
-}
-
 /// Computes the superblock [`BlockLevel`] from a PoW value's leading zero bits,
 /// capped at `max_block_level`.
-pub fn calc_level_from_pow(pow_value: U256, max_block_level: BlockLevel) -> BlockLevel {
+pub fn calc_level_from_pow(pow_value: Uint256, max_block_level: BlockLevel) -> BlockLevel {
     if pow_value.is_zero() {
         return max_block_level;
     }
     let mut leading_zeros = 0_u32;
-    for &limb in pow_value.as_limbs().iter().rev() {
+    for &limb in pow_value.0.iter().rev() {
         if limb == 0 {
             leading_zeros += 64;
         } else {
@@ -245,20 +184,42 @@ mod tests {
 
     #[test]
     fn compact_target_edge_cases() {
-        assert_eq!(compact_to_target(0), None);
-        assert_eq!(compact_to_target(0x0000_0001), None);
-        assert_eq!(compact_to_target(0x0100_0001), None);
-        assert_eq!(compact_to_target(0x0180_0001), None);
-        assert_eq!(compact_to_target(0x2101_0000), None);
-        assert!(compact_to_target(0x207f_ffff).is_some());
-        assert_eq!(compact_to_target(0x0101_0000), Some(U256::ONE));
-        assert_eq!(compact_to_target(0x0300_0001), Some(U256::ONE));
-        assert_eq!(target_to_compact(U256::ONE), 0x0101_0000);
-        assert!(is_canonical_compact_target(0x0101_0000));
-        assert!(!is_canonical_compact_target(0x0300_0001));
-        assert!(is_canonical_compact_target(0x207f_ffff));
-        assert_eq!(calc_level_from_pow(U256::ZERO, 225), 225);
-        assert_eq!(calc_level_from_pow(U256::ONE, 225), 225);
+        assert_eq!(Uint256::from_compact_target_bits(0), Uint256::ZERO);
+        assert_eq!(Uint256::from_compact_target_bits(0x0100_0001), Uint256::ZERO);
+        assert_ne!(Uint256::from_compact_target_bits(0x207f_ffff), Uint256::ZERO);
+        assert_eq!(
+            Uint256::from_compact_target_bits(0x0101_0000),
+            Uint256::from_u64(1)
+        );
+        assert_eq!(
+            Uint256::from_compact_target_bits(0x0300_0001),
+            Uint256::from_u64(1)
+        );
+        assert_eq!(Uint256::from_u64(1).compact_target_bits(), 0x0101_0000);
+        assert_eq!(calc_level_from_pow(Uint256::ZERO, 225), 225);
+        assert_eq!(calc_level_from_pow(Uint256::from_u64(1), 225), 225);
+
+        let epoch = Arc::new(EpochScratchpad::with_words(Hash::ZERO, 64).expect("pow2"));
+        for invalid_bits in [0, 0x0000_0001, 0x0100_0001, 0x0180_0001, 0x2101_0000] {
+            let hdr = Header::new_finalized(
+                BLOCK_VERSION,
+                vec![vec![Hash::ZERO]],
+                Hash::ZERO,
+                Hash::ZERO,
+                Hash::ZERO,
+                1_700_000_000_000,
+                invalid_bits,
+                0,
+                0,
+                0.into(),
+                0,
+                Hash::ZERO,
+            );
+            assert!(matches!(
+                State::with_epoch(&hdr, Arc::clone(&epoch)),
+                Err(PowError::InvalidCompactTarget(b)) if b == invalid_bits
+            ));
+        }
     }
 
     #[test]

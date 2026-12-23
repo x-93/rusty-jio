@@ -1,9 +1,12 @@
 //! Unified RPC backend orchestrating consensus, mempool, UTXO index, and peer state.
 
+pub mod collector;
+pub mod converter;
+
 use std::sync::{Arc, RwLock};
 
 use jio_connectionmanager::ConnectionManager;
-use jio_consensus_core::tx::script_public_key::ScriptPublicKey;
+use jio_consensus_core::constants::MAX_SOMPI;
 use jio_consensusmanager::ConsensusManager;
 use jio_core::time::unix_now as unix_now_ms;
 use jio_database::KeyValueStore;
@@ -66,7 +69,7 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             is_utxo_indexed: self.utxo_index.is_some(),
             is_synced: true,
-            network_name: self.consensus_manager.params().network_id.clone(),
+            network_name: self.consensus_manager.params().network_name(),
         })
     }
 
@@ -83,7 +86,7 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
             .ok_or_else(|| RpcError::Consensus("missing virtual state".into()))?;
         let params = self.consensus_manager.params();
         Ok(GetBlockDagInfoResponse {
-            network_name: params.network_id.clone(),
+            network_name: params.network_name(),
             tip_hashes: tips,
             virtual_daa_score: vs.daa_score,
             difficulty_bits: vs.bits,
@@ -97,12 +100,75 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
             .consensus_manager
             .get_block(req.hash)
             .map_err(|e| RpcError::Consensus(e.to_string()))?;
-        if !req.include_transactions {
-            if let Some(ref mut blk) = block {
-                blk.transactions.clear();
+        if !req.include_transactions
+            && let Some(ref mut blk) = block
+        {
+            blk.transactions.clear();
+        }
+        let verbose_data = if block.is_some() {
+            converter::consensus::build_block_verbose_data(&self.consensus_manager, req.hash)
+        } else {
+            None
+        };
+        Ok(GetBlockResponse {
+            block,
+            verbose_data,
+        })
+    }
+
+    fn get_blocks(&self, req: GetBlocksRequest) -> RpcResult<GetBlocksResponse> {
+        let mut queue = std::collections::VecDeque::new();
+        let mut visited = std::collections::HashSet::new();
+        if let Some(low) = req.low_hash {
+            queue.push_back(low);
+        } else {
+            if let Ok(tips) = self.consensus_manager.get_tips() {
+                for t in tips {
+                    queue.push_back(t);
+                }
+            }
+            if let Ok(Some(vs)) = self.consensus_manager.engine().get_virtual_state() {
+                queue.push_back(vs.ghostdag_data.selected_parent);
             }
         }
-        Ok(GetBlockResponse { block })
+
+        let mut block_hashes = Vec::new();
+        let mut blocks = Vec::new();
+
+        while let Some(hash) = queue.pop_front() {
+            if block_hashes.len() >= 100 || !visited.insert(hash) {
+                continue;
+            }
+            let Some(mut blk) = self
+                .consensus_manager
+                .get_block(hash)
+                .map_err(|e| RpcError::Consensus(e.to_string()))?
+            else {
+                continue;
+            };
+            for &p in blk.header.direct_parents() {
+                if !visited.contains(&p) {
+                    queue.push_back(p);
+                }
+            }
+            block_hashes.push(hash);
+            if req.include_blocks {
+                if !req.include_transactions {
+                    blk.transactions.clear();
+                }
+                let verbose_data =
+                    converter::consensus::build_block_verbose_data(&self.consensus_manager, hash);
+                blocks.push(GetBlockResponse {
+                    block: Some(blk),
+                    verbose_data,
+                });
+            }
+        }
+
+        Ok(GetBlocksResponse {
+            block_hashes,
+            blocks,
+        })
     }
 
     fn submit_block(&self, req: SubmitBlockRequest) -> RpcResult<SubmitBlockResponse> {
@@ -110,6 +176,10 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
             .consensus_manager
             .submit_block(&req.block)
             .map_err(|e| RpcError::Consensus(e.to_string()))?;
+        let tx_ids: Vec<_> = req.block.transactions.iter().map(|t| t.id()).collect();
+        if let Ok(mut mempool) = self.mempool.write() {
+            mempool.remove_transactions(&tx_ids);
+        }
         Ok(SubmitBlockResponse {
             accepted: true,
             hash,
@@ -143,7 +213,10 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
                 blue_score: vs.ghostdag_data.blue_score.saturating_add(1),
                 pruning_point: params.genesis.hash,
                 utxo_commitment: vs.utxo_commitment,
-                base_subsidy: params.pre_deflationary_phase_base_subsidy,
+                base_subsidy: self
+                    .consensus_manager
+                    .engine()
+                    .calc_block_subsidy(vs.daa_score.saturating_add(1)),
                 coinbase_data,
                 max_block_mass: params.max_block_mass,
             },
@@ -160,14 +233,82 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
         req: SubmitTransactionRequest,
     ) -> RpcResult<SubmitTransactionResponse> {
         let id = jio_consensus_core::hashing::tx::id(&req.transaction);
+        let (mass, fee) = self
+            .consensus_manager
+            .engine()
+            .validate_mempool_tx(&req.transaction)
+            .map_err(|e| RpcError::Mempool(e.to_string()))?;
         let mut mempool = self
             .mempool
             .write()
             .map_err(|_| RpcError::Internal("mempool lock poisoned".into()))?;
         mempool
-            .insert(req.transaction, 1_000, 1_000)
+            .insert(req.transaction, mass, fee)
             .map_err(|e| RpcError::Mempool(e.to_string()))?;
         Ok(SubmitTransactionResponse { transaction_id: id })
+    }
+
+    fn get_transaction(&self, req: GetTransactionRequest) -> RpcResult<GetTransactionResponse> {
+        {
+            let mempool = self
+                .mempool
+                .read()
+                .map_err(|_| RpcError::Internal("mempool lock poisoned".into()))?;
+            if let Some(entry) = mempool.get(&req.transaction_id) {
+                return Ok(GetTransactionResponse {
+                    transaction: Some(entry.tx.clone()),
+                    block_hash: None,
+                    block_daa_score: None,
+                    is_in_mempool: true,
+                });
+            }
+        }
+
+        let mut queue = std::collections::VecDeque::new();
+        let mut visited = std::collections::HashSet::new();
+        if let Ok(tips) = self.consensus_manager.get_tips() {
+            for t in tips {
+                queue.push_back(t);
+            }
+        }
+        if let Ok(Some(vs)) = self.consensus_manager.engine().get_virtual_state() {
+            queue.push_back(vs.ghostdag_data.selected_parent);
+        }
+
+        while let Some(hash) = queue.pop_front() {
+            if visited.len() >= 2_000 || !visited.insert(hash) {
+                continue;
+            }
+            let Some(blk) = self
+                .consensus_manager
+                .get_block(hash)
+                .map_err(|e| RpcError::Consensus(e.to_string()))?
+            else {
+                continue;
+            };
+            for tx in &blk.transactions {
+                if jio_consensus_core::hashing::tx::id(tx) == req.transaction_id {
+                    return Ok(GetTransactionResponse {
+                        transaction: Some(tx.clone()),
+                        block_hash: Some(hash),
+                        block_daa_score: Some(blk.header.daa_score),
+                        is_in_mempool: false,
+                    });
+                }
+            }
+            for &p in blk.header.direct_parents() {
+                if !visited.contains(&p) {
+                    queue.push_back(p);
+                }
+            }
+        }
+
+        Ok(GetTransactionResponse {
+            transaction: None,
+            block_hash: None,
+            block_daa_score: None,
+            is_in_mempool: false,
+        })
     }
 
     fn get_balances_by_addresses(
@@ -177,18 +318,124 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
         let Some(ref idx) = self.utxo_index else {
             return Err(RpcError::InvalidRequest("utxo index is disabled".into()));
         };
-        let mut entries = Vec::with_capacity(req.addresses.len());
-        for addr_str in req.addresses {
-            let addr = jio_addresses::Address::decode(&addr_str)
-                .map_err(|e| RpcError::InvalidRequest(format!("invalid address: {e}")))?;
-            let spk = ScriptPublicKey::new(0, addr.payload);
-            let balance = idx.get_balance_by_script(&spk);
-            entries.push(AddressBalanceEntry {
-                address: addr_str,
-                balance,
-            });
-        }
+        let entries = converter::index::get_balances(idx, req.addresses)?;
         Ok(GetBalancesByAddressesResponse { entries })
+    }
+
+    fn get_utxos_by_addresses(
+        &self,
+        req: GetUtxosByAddressesRequest,
+    ) -> RpcResult<GetUtxosByAddressesResponse> {
+        let Some(ref idx) = self.utxo_index else {
+            return Err(RpcError::InvalidRequest("utxo index is disabled".into()));
+        };
+        let entries = converter::index::get_utxos(idx, req.addresses)?;
+        Ok(GetUtxosByAddressesResponse { entries })
+    }
+
+    fn get_coin_supply(&self) -> RpcResult<GetCoinSupplyResponse> {
+        let circulating_sompi = if let Some(ref idx) = self.utxo_index {
+            idx.get_circulating_supply()
+        } else {
+            let vs = self
+                .consensus_manager
+                .engine()
+                .get_virtual_state()
+                .map_err(|e| RpcError::Consensus(e.to_string()))?;
+            let daa = vs.map(|v| v.daa_score).unwrap_or(0);
+            daa.saturating_mul(self.consensus_manager.params().pre_deflationary_phase_base_subsidy)
+        };
+        Ok(GetCoinSupplyResponse {
+            circulating_sompi,
+            max_sompi: MAX_SOMPI,
+        })
+    }
+
+    fn get_block_reward(&self) -> RpcResult<GetBlockRewardResponse> {
+        let vs = self
+            .consensus_manager
+            .engine()
+            .get_virtual_state()
+            .map_err(|e| RpcError::Consensus(e.to_string()))?;
+        let daa_score = vs.map(|v| v.daa_score).unwrap_or(0);
+        let block_reward_sompi = self
+            .consensus_manager
+            .engine()
+            .calc_block_subsidy(daa_score.saturating_add(1));
+        Ok(GetBlockRewardResponse {
+            block_reward_sompi,
+            daa_score,
+        })
+    }
+
+    fn get_halving(&self) -> RpcResult<GetHalvingResponse> {
+        let engine = self.consensus_manager.engine();
+        let vs = engine
+            .get_virtual_state()
+            .map_err(|e| RpcError::Consensus(e.to_string()))?;
+        let daa_score = vs.map(|v| v.daa_score).unwrap_or(0);
+        let params = self.consensus_manager.params();
+        let defl_start = params.deflationary_phase_daa_score;
+        let phase_len = params.bps().saturating_mul(31_557_600).max(1);
+        let next_halving_daa_score = if daa_score < defl_start {
+            defl_start
+        } else {
+            let elapsed = daa_score.saturating_sub(defl_start);
+            let step = elapsed / phase_len + 1;
+            defl_start.saturating_add(step.saturating_mul(phase_len))
+        };
+        let next_halving_amount_sompi = engine.calc_block_subsidy(next_halving_daa_score);
+        let remaining_blocks = next_halving_daa_score.saturating_sub(daa_score);
+        let remaining_secs = remaining_blocks.saturating_mul(params.target_time_per_block) / 1000;
+        let next_halving_timestamp = (unix_now_ms() / 1000).saturating_add(remaining_secs);
+        Ok(GetHalvingResponse {
+            next_halving_daa_score,
+            next_halving_timestamp,
+            next_halving_amount_sompi,
+        })
+    }
+
+    fn get_fee_estimate(&self) -> RpcResult<GetFeeEstimateResponse> {
+        let mempool = self
+            .mempool
+            .read()
+            .map_err(|_| RpcError::Internal("mempool lock poisoned".into()))?;
+        Ok(GetFeeEstimateResponse {
+            estimate: converter::feerate_estimate::compute_fee_estimate(&mempool),
+        })
+    }
+
+    fn estimate_network_hashes_per_second(
+        &self,
+        req: EstimateNetworkHashesPerSecondRequest,
+    ) -> RpcResult<EstimateNetworkHashesPerSecondResponse> {
+        let network_hashes_per_second = converter::consensus::estimate_hashrate(
+            &self.consensus_manager,
+            req.window_size,
+            req.start_hash,
+        );
+        Ok(EstimateNetworkHashesPerSecondResponse {
+            network_hashes_per_second,
+        })
+    }
+
+    fn get_transactions_by_addresses(
+        &self,
+        req: GetTransactionsByAddressesRequest,
+    ) -> RpcResult<GetTransactionsByAddressesResponse> {
+        let Some(ref idx) = self.utxo_index else {
+            return Err(RpcError::InvalidRequest("utxo index is disabled".into()));
+        };
+        let (total_count, entries) = converter::index::get_tx_history(
+            idx,
+            req.addresses,
+            req.limit.max(1) as usize,
+            req.offset as usize,
+        )?;
+        Ok(GetTransactionsByAddressesResponse {
+            total_count,
+            entries,
+        })
     }
 
     fn get_mempool_entries(&self) -> RpcResult<GetMempoolEntriesResponse> {
@@ -209,18 +456,9 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
     }
 
     fn get_peer_info(&self) -> RpcResult<GetPeerInfoResponse> {
-        let peers = self
-            .connection_manager
-            .connected_peers()
-            .into_iter()
-            .map(|p| RpcPeerInfo {
-                address: p.addr.to_string(),
-                is_outbound: p.is_outbound,
-                user_agent: p.user_agent,
-                protocol_version: p.protocol_version,
-            })
-            .collect();
-        Ok(GetPeerInfoResponse { peers })
+        Ok(GetPeerInfoResponse {
+            peers: converter::protocol::collect_peer_info(&self.connection_manager),
+        })
     }
 }
 
@@ -230,14 +468,14 @@ mod tests {
     use jio_addressmanager::AddressManager;
     use jio_connectionmanager::ConnectionConfig;
     use jio_consensus::consensus::ConsensusEngine;
-    use jio_consensus_core::config::params::NetworkParams;
+    use jio_consensus_core::config::params::Params;
     use jio_consensus_core::network::{NetworkId, NetworkType};
     use jio_database::MemoryStore;
 
     #[test]
     fn rpc_service_serves_info_and_dag_info() {
         let db = Arc::new(MemoryStore::default());
-        let params = NetworkParams::from_network(NetworkId::new(NetworkType::Devnet));
+        let params = Params::from(NetworkId::new(NetworkType::Devnet));
         let genesis = params.genesis.hash;
         let engine = Arc::new(ConsensusEngine::new(params, MemoryStore::default()).unwrap());
         let consensus_mgr = Arc::new(ConsensusManager::new(engine, None, None));
@@ -254,5 +492,7 @@ mod tests {
         assert_eq!(info.p2p_id, "node-1");
         let dag = svc.get_block_dag_info().unwrap();
         assert_eq!(dag.tip_hashes, vec![genesis]);
+        assert!(svc.get_coin_supply().unwrap().max_sompi > 0);
+        assert_eq!(svc.get_fee_estimate().unwrap().estimate.low_buckets[0].feerate, 1);
     }
 }

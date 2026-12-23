@@ -104,6 +104,14 @@ impl RpcApi for WrpcClient {
         }
     }
 
+    fn get_blocks(&self, req: GetBlocksRequest) -> RpcResult<GetBlocksResponse> {
+        match self.call(&RpcRequest::GetBlocks(req)).map_err(map_wrpc)? {
+            RpcResponse::GetBlocks(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
     fn submit_block(&self, req: SubmitBlockRequest) -> RpcResult<SubmitBlockResponse> {
         match self.call(&RpcRequest::SubmitBlock(req)).map_err(map_wrpc)? {
             RpcResponse::SubmitBlock(r) => Ok(r),
@@ -140,6 +148,17 @@ impl RpcApi for WrpcClient {
         }
     }
 
+    fn get_transaction(&self, req: GetTransactionRequest) -> RpcResult<GetTransactionResponse> {
+        match self
+            .call(&RpcRequest::GetTransaction(req))
+            .map_err(map_wrpc)?
+        {
+            RpcResponse::GetTransaction(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
     fn get_balances_by_addresses(
         &self,
         req: GetBalancesByAddressesRequest,
@@ -149,6 +168,80 @@ impl RpcApi for WrpcClient {
             .map_err(map_wrpc)?
         {
             RpcResponse::GetBalancesByAddresses(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
+    fn get_utxos_by_addresses(
+        &self,
+        req: GetUtxosByAddressesRequest,
+    ) -> RpcResult<GetUtxosByAddressesResponse> {
+        match self
+            .call(&RpcRequest::GetUtxosByAddresses(req))
+            .map_err(map_wrpc)?
+        {
+            RpcResponse::GetUtxosByAddresses(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
+    fn get_coin_supply(&self) -> RpcResult<GetCoinSupplyResponse> {
+        match self.call(&RpcRequest::GetCoinSupply).map_err(map_wrpc)? {
+            RpcResponse::GetCoinSupply(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
+    fn get_block_reward(&self) -> RpcResult<GetBlockRewardResponse> {
+        match self.call(&RpcRequest::GetBlockReward).map_err(map_wrpc)? {
+            RpcResponse::GetBlockReward(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
+    fn get_halving(&self) -> RpcResult<GetHalvingResponse> {
+        match self.call(&RpcRequest::GetHalving).map_err(map_wrpc)? {
+            RpcResponse::GetHalving(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
+    fn get_fee_estimate(&self) -> RpcResult<GetFeeEstimateResponse> {
+        match self.call(&RpcRequest::GetFeeEstimate).map_err(map_wrpc)? {
+            RpcResponse::GetFeeEstimate(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
+    fn estimate_network_hashes_per_second(
+        &self,
+        req: EstimateNetworkHashesPerSecondRequest,
+    ) -> RpcResult<EstimateNetworkHashesPerSecondResponse> {
+        match self
+            .call(&RpcRequest::EstimateNetworkHashesPerSecond(req))
+            .map_err(map_wrpc)?
+        {
+            RpcResponse::EstimateNetworkHashesPerSecond(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
+    fn get_transactions_by_addresses(
+        &self,
+        req: GetTransactionsByAddressesRequest,
+    ) -> RpcResult<GetTransactionsByAddressesResponse> {
+        match self
+            .call(&RpcRequest::GetTransactionsByAddresses(req))
+            .map_err(map_wrpc)?
+        {
+            RpcResponse::GetTransactionsByAddresses(r) => Ok(r),
             RpcResponse::Error(e) => Err(RpcError::Internal(e)),
             _ => Err(RpcError::Internal("unexpected RPC response".into())),
         }
@@ -203,7 +296,16 @@ mod tests {
             Err(RpcError::NotFound("mock".into()))
         }
         fn get_block(&self, _: GetBlockRequest) -> RpcResult<GetBlockResponse> {
-            Ok(GetBlockResponse { block: None })
+            Ok(GetBlockResponse {
+                block: None,
+                verbose_data: None,
+            })
+        }
+        fn get_blocks(&self, _: GetBlocksRequest) -> RpcResult<GetBlocksResponse> {
+            Ok(GetBlocksResponse {
+                block_hashes: Vec::new(),
+                blocks: Vec::new(),
+            })
         }
         fn submit_block(&self, _: SubmitBlockRequest) -> RpcResult<SubmitBlockResponse> {
             Err(RpcError::NotFound("mock".into()))
@@ -220,11 +322,75 @@ mod tests {
         ) -> RpcResult<SubmitTransactionResponse> {
             Err(RpcError::NotFound("mock".into()))
         }
+        fn get_transaction(&self, _: GetTransactionRequest) -> RpcResult<GetTransactionResponse> {
+            Ok(GetTransactionResponse {
+                transaction: None,
+                block_hash: None,
+                block_daa_score: None,
+                is_in_mempool: false,
+            })
+        }
         fn get_balances_by_addresses(
             &self,
             _: GetBalancesByAddressesRequest,
         ) -> RpcResult<GetBalancesByAddressesResponse> {
             Ok(GetBalancesByAddressesResponse {
+                entries: Vec::new(),
+            })
+        }
+        fn get_utxos_by_addresses(
+            &self,
+            _: GetUtxosByAddressesRequest,
+        ) -> RpcResult<GetUtxosByAddressesResponse> {
+            Ok(GetUtxosByAddressesResponse {
+                entries: Vec::new(),
+            })
+        }
+        fn get_coin_supply(&self) -> RpcResult<GetCoinSupplyResponse> {
+            Ok(GetCoinSupplyResponse {
+                circulating_sompi: 0,
+                max_sompi: 0,
+            })
+        }
+        fn get_block_reward(&self) -> RpcResult<GetBlockRewardResponse> {
+            Ok(GetBlockRewardResponse {
+                block_reward_sompi: 0,
+                daa_score: 0,
+            })
+        }
+        fn get_halving(&self) -> RpcResult<GetHalvingResponse> {
+            Ok(GetHalvingResponse {
+                next_halving_daa_score: 0,
+                next_halving_timestamp: 0,
+                next_halving_amount_sompi: 0,
+            })
+        }
+        fn get_fee_estimate(&self) -> RpcResult<GetFeeEstimateResponse> {
+            Ok(GetFeeEstimateResponse {
+                estimate: RpcFeeEstimate {
+                    priority_bucket: RpcFeerateBucket {
+                        feerate: 1,
+                        estimated_seconds: 1,
+                    },
+                    normal_buckets: Vec::new(),
+                    low_buckets: Vec::new(),
+                },
+            })
+        }
+        fn estimate_network_hashes_per_second(
+            &self,
+            _: EstimateNetworkHashesPerSecondRequest,
+        ) -> RpcResult<EstimateNetworkHashesPerSecondResponse> {
+            Ok(EstimateNetworkHashesPerSecondResponse {
+                network_hashes_per_second: 0,
+            })
+        }
+        fn get_transactions_by_addresses(
+            &self,
+            _: GetTransactionsByAddressesRequest,
+        ) -> RpcResult<GetTransactionsByAddressesResponse> {
+            Ok(GetTransactionsByAddressesResponse {
+                total_count: 0,
                 entries: Vec::new(),
             })
         }

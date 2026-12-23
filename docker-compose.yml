@@ -1,0 +1,63 @@
+services:
+  jiopad:
+    build:
+      context: .
+      dockerfile: deploy.dockerfile
+    container_name: jiopad
+    restart: unless-stopped
+    command:
+      - "--devnet"
+      - "--utxoindex"
+      - "--appdir"
+      - "/data"
+      - "--rpc-listen"
+      - "0.0.0.0:17110"
+      - "--p2p-listen"
+      - "0.0.0.0:17111"
+      - "--grpc-listen"
+      - "0.0.0.0:17112"
+    ports:
+      - "17110:17110"
+      - "17111:17111"
+      - "17112:17112"
+    volumes:
+      - jiopad-data:/data
+
+  jioscan:
+    image: node:20-alpine
+    container_name: jioscan
+    restart: unless-stopped
+    working_dir: /app
+    volumes:
+      - ./apps/jioscan:/app
+    environment:
+      - PORT=8080
+      - JIOPAD_RPC_HOST=jiopad
+      - JIOPAD_RPC_PORT=17110
+    command: ["node", "server.js"]
+    ports:
+      - "8080:8080"
+    depends_on:
+      - jiopad
+
+  jio-wallet-web:
+    build:
+      context: .
+      dockerfile: deploy.dockerfile
+    container_name: jio-wallet-web
+    restart: unless-stopped
+    entrypoint: ["jio-wallet-web"]
+    command:
+      - "--listen"
+      - "0.0.0.0:8085"
+      - "--rpc"
+      - "jiopad:17110"
+      - "--explorer"
+      - "http://localhost:8080"
+    ports:
+      - "8085:8085"
+    depends_on:
+      - jiopad
+
+volumes:
+  jiopad-data:

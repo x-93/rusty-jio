@@ -2,8 +2,9 @@
 
 use jio_consensus_core::BlueWorkType;
 use jio_consensus_core::block::Block;
-use jio_consensus_core::coinbase::{CoinbaseData, CoinbasePayloadData};
+use jio_consensus_core::coinbase::{CoinbaseData, MinerData};
 use jio_consensus_core::constants::{BLOCK_VERSION, TX_VERSION};
+use jio_consensus_core::errors::coinbase::CoinbaseError;
 use jio_consensus_core::hashing;
 use jio_consensus_core::header::Header;
 use jio_consensus_core::subnets::SubnetworkId;
@@ -36,7 +37,7 @@ pub struct BlockTemplateRequest {
     /// Base block subsidy in sompi (excluding tx fees).
     pub base_subsidy: u64,
     /// Miner reward destination and extra data.
-    pub coinbase_data: CoinbaseData,
+    pub coinbase_data: MinerData,
     /// Maximum block mass budget.
     pub max_block_mass: u64,
 }
@@ -53,12 +54,12 @@ pub fn build_block_template(
     let (selected_txs, total_fees) = mempool.select_transactions(req.max_block_mass);
     let total_reward = req.base_subsidy.saturating_add(total_fees);
 
-    let coinbase_meta = CoinbasePayloadData {
+    let coinbase_meta = CoinbaseData {
         blue_score: req.blue_score,
         subsidy: total_reward,
         miner_data: req.coinbase_data.clone(),
     };
-    let payload = coinbase_meta.serialize_payload()?;
+    let payload = encode_coinbase_payload(&coinbase_meta)?;
     let coinbase_outputs = if total_reward > 0 {
         vec![TransactionOutput::new(
             total_reward,
@@ -83,12 +84,14 @@ pub fn build_block_template(
 
     let tx_hashes: Vec<Hash> = txs.iter().map(hashing::tx::hash).collect();
     let hash_merkle_root = calc_merkle_root(&tx_hashes);
+    let accepted_tx_ids: Vec<Hash> = txs.iter().map(|t| t.id()).collect();
+    let accepted_id_merkle_root = calc_merkle_root(&accepted_tx_ids);
 
     let header = Header::new_finalized(
         BLOCK_VERSION,
         vec![req.parents.clone()],
         hash_merkle_root,
-        Hash::ZERO,
+        accepted_id_merkle_root,
         req.utxo_commitment,
         req.timestamp_ms,
         req.bits,
@@ -100,4 +103,32 @@ pub fn build_block_template(
     );
 
     Ok(Block::new(header, txs))
+}
+
+fn encode_coinbase_payload(data: &CoinbaseData) -> Result<Vec<u8>, CoinbaseError> {
+    const MAX_LEN: usize = 4_096;
+    let script_len =
+        u8::try_from(data.miner_data.script_public_key.len()).map_err(|_| {
+            CoinbaseError::PayloadTooLarge {
+                actual: data.miner_data.script_public_key.len(),
+                max: MAX_LEN,
+            }
+        })?;
+    let total = 19_usize
+        .saturating_add(usize::from(script_len))
+        .saturating_add(data.miner_data.extra_data.len());
+    if total > MAX_LEN {
+        return Err(CoinbaseError::PayloadTooLarge {
+            actual: total,
+            max: MAX_LEN,
+        });
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&data.blue_score.to_le_bytes());
+    out.extend_from_slice(&data.subsidy.to_le_bytes());
+    out.extend_from_slice(&data.miner_data.script_public_key.version.to_le_bytes());
+    out.push(script_len);
+    out.extend_from_slice(data.miner_data.script_public_key.script());
+    out.extend_from_slice(&data.miner_data.extra_data);
+    Ok(out)
 }

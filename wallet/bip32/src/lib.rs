@@ -1,5 +1,7 @@
 //! BIP-32/BIP-39-style derivation paths and BLAKE3 seed derivation for `rusty-jio`.
 
+pub mod mnemonic;
+
 use std::fmt;
 use std::str::FromStr;
 

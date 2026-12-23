@@ -46,7 +46,6 @@ impl<'a, S: KeyValueStore> GhostdagManager<'a, S> {
             mergeset_blues: Vec::new(),
             mergeset_reds: Vec::new(),
             blues_anticone_sizes: Vec::new(),
-            dagknight_k: None,
         }
     }
 
@@ -100,10 +99,8 @@ impl<'a, S: KeyValueStore> GhostdagManager<'a, S> {
         blue_anticones.insert(selected_parent, 0);
 
         let mut blue_score = sp_data.blue_score.saturating_add(1);
-        let mut blue_work = sp_data
-            .blue_work
-            .checked_add(block_work)
-            .unwrap_or(Uint192([u64::MAX; 3]));
+        let (sum, overflow) = sp_data.blue_work.overflowing_add(block_work);
+        let mut blue_work = if overflow { Uint192::MAX } else { sum };
 
         for candidate in mergeset {
             let mut candidate_anticone: KType = 0;
@@ -162,17 +159,14 @@ impl<'a, S: KeyValueStore> GhostdagManager<'a, S> {
                     .ghostdag
                     .get(candidate.hash)?
                     .ok_or(ConsensusError::MissingParent(candidate.hash))?;
-                let cand_delta = cand_data
-                    .blue_work
-                    .checked_sub(
-                        self.ghostdag
-                            .get(cand_data.selected_parent)?
-                            .map_or(Uint192::ZERO, |p| p.blue_work),
-                    )
-                    .unwrap_or(Uint192::ONE);
-                blue_work = blue_work
-                    .checked_add(cand_delta)
-                    .unwrap_or(Uint192([u64::MAX; 3]));
+                let (diff, borrow) = cand_data.blue_work.overflowing_sub(
+                    self.ghostdag
+                        .get(cand_data.selected_parent)?
+                        .map_or(Uint192::ZERO, |p| p.blue_work),
+                );
+                let cand_delta = if borrow { Uint192::from_u64(1) } else { diff };
+                let (sum, overflow) = blue_work.overflowing_add(cand_delta);
+                blue_work = if overflow { Uint192::MAX } else { sum };
             } else {
                 mergeset_reds.push(candidate.hash);
             }
@@ -190,7 +184,6 @@ impl<'a, S: KeyValueStore> GhostdagManager<'a, S> {
             mergeset_blues,
             mergeset_reds,
             blues_anticone_sizes,
-            dagknight_k: None,
         })
     }
 }

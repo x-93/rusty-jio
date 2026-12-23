@@ -47,6 +47,16 @@ impl<S: KeyValueStore> DbUtxoSetStore<S> {
         }
         Ok(())
     }
+
+    /// Scans all persisted `(TransactionOutpoint, UtxoEntry)` pairs from the virtual UTXO set.
+    pub fn entries(&self) -> Result<Vec<(TransactionOutpoint, UtxoEntry)>, DbError> {
+        let rows = self.access.scan()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (k, v) in rows {
+            out.push((decode_borsh(&k)?, decode_borsh(&v)?));
+        }
+        Ok(out)
+    }
 }
 
 impl<S: KeyValueStore> UtxoView for DbUtxoSetStore<S> {

@@ -1,4 +1,4 @@
-//! GHOSTDAG & DAGKNIGHT cluster metadata store.
+//! GHOSTDAG cluster metadata store.
 
 use std::sync::Arc;
 
@@ -12,8 +12,9 @@ use jio_database::registry::DatabaseStorePrefixes;
 use jio_hashes::Hash;
 
 use crate::model::stores::{decode_borsh, encode_borsh};
+use crate::processes::ghostdag::ordering::SortableBlock;
 
-/// GHOSTDAG / DAGKNIGHT ordering metadata stored per block.
+/// GHOSTDAG ordering metadata stored per block.
 #[derive(Debug, Clone, PartialEq, Eq, Default, BorshSerialize, BorshDeserialize)]
 pub struct GhostdagData {
     /// Cumulative count of blue blocks in the block's past.
@@ -28,8 +29,53 @@ pub struct GhostdagData {
     pub mergeset_reds: Vec<Hash>,
     /// Anticone sizes of mergeset blues within this block's blue set.
     pub blues_anticone_sizes: Vec<(Hash, KType)>,
-    /// Effective `k` chosen by DAGKNIGHT Minimal-k Majority Cluster (`None` for fixed-k GHOSTDAG).
-    pub dagknight_k: Option<KType>,
+}
+
+impl GhostdagData {
+    /// Total number of blocks in this block's mergeset (`blues + reds`).
+    pub fn mergeset_size(&self) -> usize {
+        self.mergeset_blues.len() + self.mergeset_reds.len()
+    }
+
+    /// Iterates over all block hashes in this block's mergeset (`blues` then `reds`).
+    pub fn unordered_mergeset(&self) -> impl Iterator<Item = Hash> + '_ {
+        self.mergeset_blues
+            .iter()
+            .copied()
+            .chain(self.mergeset_reds.iter().copied())
+    }
+
+    /// Iterates over mergeset blocks excluding `selected_parent` in ascending `SortableBlock` order.
+    pub fn ascending_mergeset_without_selected_parent<'a>(
+        &'a self,
+        store: &'a (impl GhostdagStoreReader + ?Sized),
+    ) -> impl Iterator<Item = SortableBlock> + 'a {
+        let mut blocks: Vec<SortableBlock> = self
+            .unordered_mergeset()
+            .filter(|&h| h != self.selected_parent)
+            .map(|h| SortableBlock::new(h, store.get_blue_work(h).unwrap_or_default()))
+            .collect();
+        blocks.sort_unstable();
+        blocks.into_iter()
+    }
+}
+
+/// Read-only GHOSTDAG metadata accessor trait.
+pub trait GhostdagStoreReader {
+    /// Returns the stored `blue_score` for `hash`.
+    fn get_blue_score(&self, hash: Hash) -> Result<u64, DbError>;
+    /// Returns the stored `blue_work` for `hash`.
+    fn get_blue_work(&self, hash: Hash) -> Result<BlueWorkType, DbError>;
+}
+
+impl<S: KeyValueStore> GhostdagStoreReader for DbGhostdagStore<S> {
+    fn get_blue_score(&self, hash: Hash) -> Result<u64, DbError> {
+        Ok(self.get(hash)?.map_or(0, |gd| gd.blue_score))
+    }
+
+    fn get_blue_work(&self, hash: Hash) -> Result<BlueWorkType, DbError> {
+        Ok(self.get(hash)?.map_or(BlueWorkType::ZERO, |gd| gd.blue_work))
+    }
 }
 
 /// Persistent + cached store mapping block [`Hash`] -> [`GhostdagData`].

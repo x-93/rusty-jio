@@ -6,7 +6,7 @@ pub mod mempool;
 
 #[cfg(test)]
 mod tests {
-    use jio_consensus_core::coinbase::CoinbaseData;
+    use jio_consensus_core::coinbase::MinerData;
     use jio_consensus_core::constants::{SOMPI_PER_JIO, TX_VERSION};
     use jio_consensus_core::subnets::SubnetworkId;
     use jio_consensus_core::tx::script_public_key::ScriptPublicKey;
@@ -71,7 +71,7 @@ mod tests {
                 pruning_point: Hash::ZERO,
                 utxo_commitment: Hash::ZERO,
                 base_subsidy: 500 * SOMPI_PER_JIO,
-                coinbase_data: CoinbaseData {
+                coinbase_data: MinerData {
                     script_public_key: spk,
                     extra_data: b"miner".to_vec(),
                 },

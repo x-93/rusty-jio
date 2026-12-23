@@ -1,11 +1,11 @@
 //! Consensus unit test helpers.
 
-use jio_consensus_core::config::params::NetworkParams;
+use jio_consensus_core::config::params::MAINNET_PARAMS;
 use jio_database::MemoryStore;
 
 use crate::consensus::ConsensusEngine;
 
-/// Creates an in-memory [`ConsensusEngine`] initialized with default testnet parameters.
+/// Creates an in-memory [`ConsensusEngine`] initialized with default mainnet parameters.
 pub fn init_test_consensus() -> ConsensusEngine<MemoryStore> {
-    ConsensusEngine::new(NetworkParams::default(), MemoryStore::new()).expect("init consensus")
+    ConsensusEngine::new(MAINNET_PARAMS, MemoryStore::new()).expect("init consensus")
 }

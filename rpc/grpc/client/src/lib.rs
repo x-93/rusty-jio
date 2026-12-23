@@ -65,6 +65,14 @@ impl RpcApi for GrpcClient {
         }
     }
 
+    fn get_blocks(&self, req: GetBlocksRequest) -> RpcResult<GetBlocksResponse> {
+        match self.call(RpcRequest::GetBlocks(req)).map_err(map_grpc)? {
+            RpcResponse::GetBlocks(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
     fn submit_block(&self, req: SubmitBlockRequest) -> RpcResult<SubmitBlockResponse> {
         match self.call(RpcRequest::SubmitBlock(req)).map_err(map_grpc)? {
             RpcResponse::SubmitBlock(r) => Ok(r),
@@ -101,6 +109,17 @@ impl RpcApi for GrpcClient {
         }
     }
 
+    fn get_transaction(&self, req: GetTransactionRequest) -> RpcResult<GetTransactionResponse> {
+        match self
+            .call(RpcRequest::GetTransaction(req))
+            .map_err(map_grpc)?
+        {
+            RpcResponse::GetTransaction(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
     fn get_balances_by_addresses(
         &self,
         req: GetBalancesByAddressesRequest,
@@ -110,6 +129,80 @@ impl RpcApi for GrpcClient {
             .map_err(map_grpc)?
         {
             RpcResponse::GetBalancesByAddresses(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
+    fn get_utxos_by_addresses(
+        &self,
+        req: GetUtxosByAddressesRequest,
+    ) -> RpcResult<GetUtxosByAddressesResponse> {
+        match self
+            .call(RpcRequest::GetUtxosByAddresses(req))
+            .map_err(map_grpc)?
+        {
+            RpcResponse::GetUtxosByAddresses(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
+    fn get_coin_supply(&self) -> RpcResult<GetCoinSupplyResponse> {
+        match self.call(RpcRequest::GetCoinSupply).map_err(map_grpc)? {
+            RpcResponse::GetCoinSupply(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
+    fn get_block_reward(&self) -> RpcResult<GetBlockRewardResponse> {
+        match self.call(RpcRequest::GetBlockReward).map_err(map_grpc)? {
+            RpcResponse::GetBlockReward(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
+    fn get_halving(&self) -> RpcResult<GetHalvingResponse> {
+        match self.call(RpcRequest::GetHalving).map_err(map_grpc)? {
+            RpcResponse::GetHalving(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
+    fn get_fee_estimate(&self) -> RpcResult<GetFeeEstimateResponse> {
+        match self.call(RpcRequest::GetFeeEstimate).map_err(map_grpc)? {
+            RpcResponse::GetFeeEstimate(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
+    fn estimate_network_hashes_per_second(
+        &self,
+        req: EstimateNetworkHashesPerSecondRequest,
+    ) -> RpcResult<EstimateNetworkHashesPerSecondResponse> {
+        match self
+            .call(RpcRequest::EstimateNetworkHashesPerSecond(req))
+            .map_err(map_grpc)?
+        {
+            RpcResponse::EstimateNetworkHashesPerSecond(r) => Ok(r),
+            RpcResponse::Error(e) => Err(RpcError::Internal(e)),
+            _ => Err(RpcError::Internal("unexpected RPC response".into())),
+        }
+    }
+
+    fn get_transactions_by_addresses(
+        &self,
+        req: GetTransactionsByAddressesRequest,
+    ) -> RpcResult<GetTransactionsByAddressesResponse> {
+        match self
+            .call(RpcRequest::GetTransactionsByAddresses(req))
+            .map_err(map_grpc)?
+        {
+            RpcResponse::GetTransactionsByAddresses(r) => Ok(r),
             RpcResponse::Error(e) => Err(RpcError::Internal(e)),
             _ => Err(RpcError::Internal("unexpected RPC response".into())),
         }

@@ -95,3 +95,21 @@ impl<S: KeyValueStore> DbHeadersStore<S> {
         self.headers.has(hash.as_ref())
     }
 }
+
+/// Read-only header metadata accessor trait.
+pub trait HeaderStoreReader {
+    /// Returns the stored `daa_score` for `hash`.
+    fn get_daa_score(&self, hash: Hash) -> Result<u64, DbError>;
+    /// Returns the stored [`CompactHeaderData`] for `hash`.
+    fn get_compact_header_data(&self, hash: Hash) -> Result<CompactHeaderData, DbError>;
+}
+
+impl<S: KeyValueStore> HeaderStoreReader for DbHeadersStore<S> {
+    fn get_daa_score(&self, hash: Hash) -> Result<u64, DbError> {
+        Ok(self.get_compact(hash)?.map_or(0, |c| c.daa_score))
+    }
+
+    fn get_compact_header_data(&self, hash: Hash) -> Result<CompactHeaderData, DbError> {
+        self.get_compact(hash)?.ok_or(DbError::KeyNotFound)
+    }
+}

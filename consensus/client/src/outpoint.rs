@@ -1,12 +1,25 @@
-//! Transaction outpoint identifier.
-
+use jio_consensus_core::tx::TransactionOutpoint as CoreOutpoint;
 use jio_hashes::Hash;
+use serde::{Deserialize, Serialize};
 
-/// Identifies a specific output of a prior transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TransactionOutpoint {
-    /// Transaction hash.
     pub transaction_id: Hash,
-    /// Output index within that transaction.
     pub index: u32,
+}
+
+impl From<CoreOutpoint> for TransactionOutpoint {
+    fn from(o: CoreOutpoint) -> Self {
+        Self {
+            transaction_id: o.transaction_id,
+            index: o.index,
+        }
+    }
+}
+
+impl From<TransactionOutpoint> for CoreOutpoint {
+    fn from(o: TransactionOutpoint) -> Self {
+        Self::new(o.transaction_id, o.index)
+    }
 }

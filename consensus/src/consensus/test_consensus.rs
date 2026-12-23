@@ -51,7 +51,7 @@ fn mine_header(scratchpad: Arc<EpochScratchpad>, mut header: Header) -> Header {
 #[test]
 fn submit_valid_child_of_genesis() {
     let mut engine = init_test_consensus();
-    let genesis = engine.params().genesis_hash;
+    let genesis = engine.params().genesis.hash;
     let scratchpad = engine
         .epoch_scratchpad(engine.epoch_seed())
         .expect("epoch scratchpad");
@@ -101,13 +101,12 @@ fn submit_valid_child_of_genesis() {
             .len(),
         1
     );
-    let dk = engine
+    let gd = engine
         .ghostdag_data(&block_hash)
         .expect("ghostdag lookup")
         .expect("ghostdag stored");
-    assert_eq!(dk.blue_score, 1);
-    assert_eq!(dk.dagknight_k, Some(0));
-    assert_eq!(dk.selected_parent, genesis);
+    assert_eq!(gd.blue_score, 1);
+    assert_eq!(gd.selected_parent, genesis);
     assert!(
         engine
             .reachability_inquirer()
@@ -138,7 +137,7 @@ fn rejects_unknown_parent() {
 #[test]
 fn rejects_invalid_pow() {
     let engine = init_test_consensus();
-    let genesis = engine.params().genesis_hash;
+    let genesis = engine.params().genesis.hash;
     let block = Block {
         header: test_header(vec![genesis], 0x0300_0001, 0),
         transactions: Vec::new(),
@@ -149,7 +148,7 @@ fn rejects_invalid_pow() {
 #[test]
 fn rejects_forged_cached_header_hash() {
     let engine = init_test_consensus();
-    let genesis = engine.params().genesis_hash;
+    let genesis = engine.params().genesis.hash;
     let scratchpad = engine
         .epoch_scratchpad(engine.epoch_seed())
         .expect("epoch scratchpad");
@@ -186,7 +185,7 @@ fn epoch_cache_evicts_oldest_beyond_capacity() {
 #[test]
 fn rejects_duplicate_parents_and_tampered_merkle_root() {
     let engine = init_test_consensus();
-    let genesis = engine.params().genesis_hash;
+    let genesis = engine.params().genesis.hash;
     let scratchpad = engine
         .epoch_scratchpad(engine.epoch_seed())
         .expect("epoch scratchpad");

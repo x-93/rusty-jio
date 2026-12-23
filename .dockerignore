@@ -1,0 +1,6 @@
+target/
+.git/
+.jiopad/
+**/node_modules/
+**/*.wallet
+*.log

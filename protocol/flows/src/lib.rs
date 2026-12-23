@@ -2,6 +2,7 @@
 
 pub mod flow_context;
 pub mod flow_trait;
+pub mod flowcontext;
 pub mod v5;
 pub mod v6;
 
@@ -12,7 +13,7 @@ mod tests {
 
     use jio_addressmanager::AddressManager;
     use jio_consensus::consensus::ConsensusEngine;
-    use jio_consensus_core::config::params::NetworkParams;
+    use jio_consensus_core::config::params::Params;
     use jio_consensus_core::network::{NetworkId, NetworkType};
     use jio_consensusmanager::ConsensusManager;
     use jio_database::MemoryStore;
@@ -27,7 +28,7 @@ mod tests {
     #[test]
     fn v6_flow_handles_ping_and_pruning_anticone() {
         let db = Arc::new(MemoryStore::default());
-        let params = NetworkParams::from_network(NetworkId::new(NetworkType::Devnet));
+        let params = Params::from(NetworkId::new(NetworkType::Devnet));
         let genesis = params.genesis.hash;
         let engine = Arc::new(ConsensusEngine::new(params, MemoryStore::default()).unwrap());
         let cm = Arc::new(ConsensusManager::new(engine, None, None));

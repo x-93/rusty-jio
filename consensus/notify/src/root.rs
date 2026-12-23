@@ -1,5 +1,18 @@
-//! Root notification subscription target.
+//! Root notification dispatcher bridging consensus to downstream subscribers.
 
-/// Marker root for consensus notification routing.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ConsensusNotificationRoot;
+use std::sync::Arc;
+
+use crate::notifier::ConsensusNotifier;
+
+#[derive(Clone)]
+pub struct ConsensusNotifyRoot {
+    pub notifier: Arc<ConsensusNotifier>,
+}
+
+impl ConsensusNotifyRoot {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            notifier: Arc::new(ConsensusNotifier::new(capacity)),
+        }
+    }
+}

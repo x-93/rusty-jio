@@ -10,16 +10,16 @@ pub mod test_consensus;
 pub mod utxo_set_override;
 
 use std::collections::VecDeque;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use jio_consensus_core::{
-    BlockHashSet, HashMapCustomHasher,
     acceptance_data::AcceptanceData,
     block::Block,
     blockstatus::BlockStatus,
-    config::params::NetworkParams,
+    config::params::Params,
     constants::BLOCK_VERSION,
     errors::block::BlockError,
+    errors::config::ConfigError,
     errors::consensus::ConsensusCoreError,
     header::Header,
     quhash::{QuHash, UtxoQuHashExtensions},
@@ -27,11 +27,19 @@ use jio_consensus_core::{
 };
 use jio_consensus_notify::notification::Notification;
 use jio_core::{CoreError, Service};
-use jio_database::cache::CachePolicy;
+
+use crate::consensus::cache_policy_builder::CachePolicyBuilder;
+use crate::consensus::services::ConsensusServices;
+use crate::consensus::storage::ConsensusStorage;
+use crate::pipeline::body_processor::processor::BlockBodyProcessor;
+use crate::pipeline::deps_manager::DepsManager;
+use crate::pipeline::header_processor::processor::HeaderProcessor;
+use crate::pipeline::monitor::PipelineMonitor;
+use crate::pipeline::pruning_processor::processor::PruningProcessor;
+use crate::pipeline::virtual_processor::VirtualProcessor;
 use jio_database::{DbError, KeyValueStore};
 use jio_hashes::Hash;
-use jio_math::Uint192;
-use jio_pow::{EpochScratchpad, State as PowState};
+use jio_pow::EpochScratchpad;
 
 use crate::errors::ConsensusError;
 use crate::model::stores::acceptance_data::DbAcceptanceDataStore;
@@ -46,12 +54,15 @@ use crate::model::stores::utxo_diffs::DbUtxoDiffsStore;
 use crate::model::stores::utxo_multisets::DbUtxoMultisetsStore;
 use crate::model::stores::utxo_set::DbUtxoSetStore;
 use crate::model::stores::virtual_state::{DbVirtualStateStore, VirtualState};
-use crate::pipeline::virtual_processor::utxo_validation::resolve_mergeset_utxos;
-use crate::processes::dagknight::DagKnightManager;
+use crate::pipeline::header_processor::post_pow_validation::validate_header_pow;
+use crate::pipeline::header_processor::pre_pow_validation::validate_header_pre_pow;
+use crate::processes::coinbase::calc_block_subsidy;
+use crate::processes::difficulty::calc_next_difficulty_bits;
+use crate::processes::past_median_time::calc_past_median_time;
 use crate::processes::ghostdag::protocol::GhostdagManager;
 use crate::processes::reachability::inquirer::ReachabilityInquirer;
 use crate::processes::reachability::tree::ReachabilityTree;
-use crate::processes::transaction_validator::tx_validation_in_isolation::validate_tx_in_isolation;
+use crate::processes::window::collect_dag_daa_and_pmt_windows;
 
 /// Maximum number of 4 MiB PoW epoch scratchpads retained in RAM (16 MiB cap).
 const MAX_CACHED_EPOCHS: usize = 4;
@@ -59,70 +70,102 @@ const MAX_CACHED_EPOCHS: usize = 4;
 /// Stateful consensus engine backed by a [`KeyValueStore`].
 #[derive(Debug)]
 pub struct ConsensusEngine<S: KeyValueStore> {
-    params: NetworkParams,
+    params: Params,
     store: Arc<S>,
-    headers: DbHeadersStore<S>,
-    statuses: DbStatusesStore<S>,
-    relations: DbRelationsStore<S>,
-    reachability: DbReachabilityStore<S>,
-    ghostdag: DbGhostdagStore<S>,
-    tips: DbTipsStore<S>,
-    block_txs: DbBlockTransactionsStore<S>,
-    acceptance_data: DbAcceptanceDataStore<S>,
-    utxo_diffs: DbUtxoDiffsStore<S>,
-    utxo_commitments: DbUtxoMultisetsStore<S>,
-    utxo_set: DbUtxoSetStore<S>,
-    virtual_state: DbVirtualStateStore<S>,
+    storage: ConsensusStorage<S>,
+    services: ConsensusServices<S>,
+    headers: Arc<DbHeadersStore<S>>,
+    statuses: Arc<DbStatusesStore<S>>,
+    relations: Arc<DbRelationsStore<S>>,
+    reachability: Arc<DbReachabilityStore<S>>,
+    ghostdag: Arc<DbGhostdagStore<S>>,
+    tips: Arc<DbTipsStore<S>>,
+    block_txs: Arc<DbBlockTransactionsStore<S>>,
+    acceptance_data: Arc<DbAcceptanceDataStore<S>>,
+    utxo_diffs: Arc<DbUtxoDiffsStore<S>>,
+    utxo_commitments: Arc<DbUtxoMultisetsStore<S>>,
+    utxo_set: Arc<DbUtxoSetStore<S>>,
+    virtual_state: Arc<DbVirtualStateStore<S>>,
     quhash: RwLock<QuHash>,
     epoch_cache: RwLock<VecDeque<(Hash, Arc<EpochScratchpad>)>>,
+    deps_manager: Arc<DepsManager>,
+    pipeline_monitor: Arc<PipelineMonitor>,
+    block_write_lock: Mutex<()>,
     running: bool,
 }
 
 impl<S: KeyValueStore> ConsensusEngine<S> {
     /// Creates a new [`ConsensusEngine`] and initializes the genesis DAG state.
-    pub fn new(params: NetworkParams, store: S) -> Result<Self, ConsensusError> {
-        params.validate().map_err(ConsensusCoreError::from)?;
+    pub fn new(params: Params, store: S) -> Result<Self, ConsensusError> {
+        if params.target_time_per_block == 0 {
+            return Err(ConsensusCoreError::from(ConfigError::InvalidTargetBlockTime).into());
+        }
+        if params.ghostdag_k == 0 {
+            return Err(ConsensusCoreError::from(ConfigError::InvalidGhostdagK).into());
+        }
+        if params.legacy_difficulty_window_size == 0 || params.sampled_difficulty_window_size == 0 {
+            return Err(ConsensusCoreError::from(ConfigError::InvalidDifficultyWindow).into());
+        }
+        if params.pruning_depth <= params.finality_depth {
+            return Err(ConsensusCoreError::from(ConfigError::InvalidPruningDepth {
+                pruning_depth: params.pruning_depth,
+                finality_depth: params.finality_depth,
+            })
+            .into());
+        }
         let store = Arc::new(store);
-        let policy = CachePolicy::default();
+        let storage = ConsensusStorage::new(Arc::clone(&store), &CachePolicyBuilder::default());
+        let services = ConsensusServices::new(&storage);
 
-        let headers = DbHeadersStore::new(Arc::clone(&store), policy);
-        let statuses = DbStatusesStore::new(Arc::clone(&store), policy);
-        let relations = DbRelationsStore::new(Arc::clone(&store), policy);
-        let reachability = DbReachabilityStore::new(Arc::clone(&store), policy);
-        let ghostdag = DbGhostdagStore::new(Arc::clone(&store), policy);
-        let tips = DbTipsStore::new(Arc::clone(&store));
-        let block_txs = DbBlockTransactionsStore::new(Arc::clone(&store), policy);
-        let acceptance_data = DbAcceptanceDataStore::new(Arc::clone(&store), policy);
-        let utxo_diffs = DbUtxoDiffsStore::new(Arc::clone(&store), policy);
-        let utxo_commitments = DbUtxoMultisetsStore::new(Arc::clone(&store), policy);
-        let utxo_set = DbUtxoSetStore::new(Arc::clone(&store));
-        let virtual_state = DbVirtualStateStore::new(Arc::clone(&store));
+        let headers = Arc::clone(&storage.headers);
+        let statuses = Arc::clone(&storage.statuses);
+        let relations = Arc::clone(&storage.relations);
+        let reachability = Arc::clone(&storage.reachability);
+        let ghostdag = Arc::clone(&storage.ghostdag);
+        let tips = Arc::clone(&storage.tips);
+        let block_txs = Arc::clone(&storage.block_txs);
+        let acceptance_data = Arc::clone(&storage.acceptance_data);
+        let utxo_diffs = Arc::clone(&storage.utxo_diffs);
+        let utxo_commitments = Arc::clone(&storage.utxo_commitments);
+        let utxo_set = Arc::clone(&storage.utxo_set);
+        let virtual_state = Arc::clone(&storage.virtual_state);
 
-        let genesis_block = params.genesis.to_block();
-        let genesis_gd = GhostdagManager::<S>::genesis_data();
-        let quhash = QuHash::new();
-        let genesis_utxo_commitment = quhash.finalize();
+        let genesis_block = Block::from(&params.genesis);
+        let mut quhash = QuHash::new();
+        let already_initialized =
+            virtual_state.get()?.is_some() && headers.has(params.genesis.hash)?;
 
-        headers.insert(&genesis_block.header)?;
-        statuses.set(params.genesis_hash, BlockStatus::StatusUTXOValid)?;
-        relations.insert(params.genesis_hash, &[])?;
-        ReachabilityTree::new(&reachability).init_origin(params.genesis_hash)?;
-        ghostdag.insert(params.genesis_hash, &genesis_gd)?;
-        tips.set(&[params.genesis_hash])?;
-        block_txs.insert(params.genesis_hash, &genesis_block.transactions)?;
-        utxo_commitments.insert(params.genesis_hash, genesis_utxo_commitment)?;
-        virtual_state.set(&VirtualState {
-            parents: vec![params.genesis_hash],
-            daa_score: genesis_block.header.daa_score,
-            bits: genesis_block.header.bits,
-            past_median_time: genesis_block.header.timestamp,
-            ghostdag_data: genesis_gd,
-            utxo_commitment: genesis_utxo_commitment,
-        })?;
+        if already_initialized {
+            for (outpoint, entry) in utxo_set.entries()? {
+                quhash.add_utxo(&outpoint, &entry)?;
+            }
+        } else {
+            let genesis_gd = GhostdagManager::<S>::genesis_data();
+            let genesis_utxo_commitment = quhash.finalize();
+
+            headers.insert(&genesis_block.header)?;
+            statuses.set(params.genesis.hash, BlockStatus::StatusUTXOValid)?;
+            relations.insert(params.genesis.hash, &[])?;
+            ReachabilityTree::new(&reachability).init_origin(params.genesis.hash)?;
+            ghostdag.insert(params.genesis.hash, &genesis_gd)?;
+            tips.set(&[params.genesis.hash])?;
+            block_txs.insert(params.genesis.hash, &genesis_block.transactions)?;
+            utxo_commitments.insert(params.genesis.hash, genesis_utxo_commitment)?;
+            virtual_state.set(&VirtualState {
+                parents: vec![params.genesis.hash],
+                daa_score: genesis_block.header.daa_score,
+                bits: genesis_block.header.bits,
+                past_median_time: genesis_block.header.timestamp,
+                ghostdag_data: genesis_gd,
+                utxo_commitment: genesis_utxo_commitment,
+            })?;
+        }
 
         Ok(Self {
             params,
             store,
+            storage,
+            services,
             headers,
             statuses,
             relations,
@@ -137,18 +180,73 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
             virtual_state,
             quhash: RwLock::new(quhash),
             epoch_cache: RwLock::new(VecDeque::with_capacity(MAX_CACHED_EPOCHS)),
+            deps_manager: Arc::new(DepsManager::new()),
+            pipeline_monitor: Arc::new(PipelineMonitor::new()),
+            block_write_lock: Mutex::new(()),
             running: false,
         })
     }
 
-    /// Returns the active [`NetworkParams`].
-    pub const fn params(&self) -> &NetworkParams {
+    /// Returns the consensus pipeline dependency manager.
+    pub fn deps_manager(&self) -> &Arc<DepsManager> {
+        &self.deps_manager
+    }
+
+    /// Returns the consensus pipeline telemetry monitor.
+    pub fn pipeline_monitor(&self) -> &Arc<PipelineMonitor> {
+        &self.pipeline_monitor
+    }
+
+    /// Returns the consensus storage bundle.
+    pub const fn storage(&self) -> &ConsensusStorage<S> {
+        &self.storage
+    }
+
+    /// Returns the consensus service registry.
+    pub const fn services(&self) -> &ConsensusServices<S> {
+        &self.services
+    }
+
+    /// Returns the active [`Params`].
+    pub const fn params(&self) -> &Params {
         &self.params
+    }
+
+    /// Validates a non-coinbase transaction against the current UTXO set and virtual state,
+    /// returning `(compute_mass, fee_sompi)`.
+    pub fn validate_mempool_tx(
+        &self,
+        tx: &jio_consensus_core::tx::Transaction,
+    ) -> Result<(u64, u64), ConsensusError> {
+        let vs = self
+            .get_virtual_state()?
+            .ok_or_else(|| ConsensusError::Core(ConsensusCoreError::MissingParents))?;
+        let next_daa = vs.daa_score.saturating_add(1);
+        let pop = jio_consensus_core::utxo::utxo_view::populate_tx_from_view(&*self.utxo_set, tx)
+            .map_err(|e| {
+                ConsensusError::Virtual(
+                    crate::pipeline::virtual_processor::errors::VirtualProcessorError::Utxo(e),
+                )
+            })?;
+        crate::processes::transaction_validator::tx_validation_not_utxo_related::validate_tx_not_utxo_related(
+            tx,
+            next_daa,
+            vs.past_median_time,
+        )
+        .map_err(ConsensusError::TxValidation)?;
+        let fee = crate::processes::transaction_validator::transaction_validator_populated::validate_populated_transaction(
+            &pop,
+            next_daa,
+            self.params.coinbase_maturity,
+        )
+        .map_err(ConsensusError::TxValidation)?;
+        let mass = jio_consensus_core::mass::calc_tx_compute_mass(tx);
+        Ok((mass, fee))
     }
 
     /// Returns the active PoW epoch seed (anchored at genesis until DAA epoch rotation).
     pub const fn epoch_seed(&self) -> Hash {
-        self.params.genesis_hash
+        self.params.genesis.hash
     }
 
     /// Returns current unreferenced DAG tip hashes.
@@ -156,7 +254,7 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
         Ok(self.tips.get()?)
     }
 
-    /// Returns stored [`GhostdagData`] (including `dagknight_k`) for `hash`.
+    /// Returns stored [`GhostdagData`] for `hash`.
     pub fn ghostdag_data(&self, hash: &Hash) -> Result<Option<GhostdagData>, ConsensusError> {
         Ok(self.ghostdag.get(*hash)?)
     }
@@ -177,12 +275,12 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
     }
 
     /// Returns a reference to the persisted virtual [`DbUtxoSetStore`].
-    pub const fn utxo_set(&self) -> &DbUtxoSetStore<S> {
+    pub fn utxo_set(&self) -> &DbUtxoSetStore<S> {
         &self.utxo_set
     }
 
     /// Returns a [`ReachabilityInquirer`] over the consensus reachability store.
-    pub const fn reachability_inquirer(&self) -> ReachabilityInquirer<'_, S> {
+    pub fn reachability_inquirer(&self) -> ReachabilityInquirer<'_, S> {
         ReachabilityInquirer::new(&self.reachability)
     }
 
@@ -242,86 +340,98 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
             })
             .into());
         }
-        let mut seen = BlockHashSet::with_capacity(parents.len());
-        for parent in parents {
-            if !seen.insert(*parent) {
-                return Err(ConsensusCoreError::from(BlockError::DuplicateParent(*parent)).into());
-            }
-            if !self.headers.has(*parent)? {
-                return Err(ConsensusError::MissingParent(*parent));
-            }
-        }
+        validate_header_pre_pow(header, &self.headers)?;
         let scratchpad = self.epoch_scratchpad(self.epoch_seed())?;
-        let (passed, _) = PowState::with_epoch(header, scratchpad)?.check_pow(header.nonce);
-        if !passed {
-            return Err(ConsensusError::InvalidPow);
-        }
-        Ok(())
+        validate_header_pow(header, scratchpad)
     }
 
-    /// Validates and records a [`Block`] in the BlockDAG (Reachability, DAGKNIGHT ordering,
-    /// UTXO mergeset resolution, `AcceptanceData`, and `QuHash` UTXO commitment).
+    /// Validates and records a [`Block`] through the staged pipeline
+    /// (`HeaderProcessor` -> `BlockBodyProcessor` -> `VirtualProcessor` -> `PruningProcessor`).
     pub fn submit_block(&self, block: &Block) -> Result<Hash, ConsensusError> {
+        let _write_guard = self
+            .block_write_lock
+            .lock()
+            .map_err(|_| DbError::LockPoisoned)?;
         let hash = jio_consensus_core::hashing::header::hash(&block.header);
         if self.headers.has(hash)? {
             return Err(ConsensusError::DuplicateBlock(hash));
         }
-        self.validate_header(&block.header)?;
-        if !block.verify_merkle_root() {
-            return Err(ConsensusCoreError::from(BlockError::InvalidMerkleRoot).into());
-        }
-        for tx in &block.transactions {
-            validate_tx_in_isolation(tx)?;
-        }
 
-        let parents = block.header.direct_parents();
-        let (_, dk_data) =
-            DagKnightManager::new(&self.relations, &self.reachability, &self.ghostdag)
-                .order_block(parents, self.params.ghostdag_k, Uint192::ONE)?;
+        let scratchpad = self.epoch_scratchpad(self.epoch_seed())?;
+        let ghostdag_data =
+            HeaderProcessor::new(&self.storage, &self.params).process_header(&block.header, scratchpad)?;
+        self.pipeline_monitor.inc_headers();
 
-        let resolution = resolve_mergeset_utxos(
-            &self.utxo_set,
-            &[(hash, &block.transactions)],
-            block.header.daa_score,
-            block.header.timestamp,
-            self.params.coinbase_maturity,
-        )?;
+        BlockBodyProcessor::new(&self.storage, &self.params).process_body(block)?;
+        self.pipeline_monitor.inc_bodies();
 
-        let new_commitment = {
-            let mut qh = self.quhash.write().map_err(|_| DbError::LockPoisoned)?;
-            qh.apply_utxo_diff(&resolution.utxo_diff)?;
-            qh.finalize()
-        };
+        VirtualProcessor::new(&self.storage, &self.params, &self.quhash)
+            .process_block(block, &ghostdag_data)?;
+        self.pipeline_monitor.inc_virtual();
 
-        self.utxo_set.apply_diff(&resolution.utxo_diff)?;
-        self.utxo_diffs.insert(hash, &resolution.utxo_diff)?;
-        self.acceptance_data
-            .insert(hash, &resolution.acceptance_data)?;
-        self.utxo_commitments.insert(hash, new_commitment)?;
+        let current_tips = self.tips.get()?;
+        let virtual_selected_parent = GhostdagManager::new(
+            &self.relations,
+            &self.reachability,
+            &self.ghostdag,
+        )
+        .find_selected_parent(&current_tips)
+        .unwrap_or(hash);
+        let tip_header = self
+            .headers
+            .get_header(virtual_selected_parent)?
+            .unwrap_or_else(|| block.header.clone());
+        let (next_bits, past_median_time) =
+            self.compute_next_window_state(&tip_header, virtual_selected_parent)?;
 
-        self.headers.insert(&block.header)?;
-        self.block_txs.insert(hash, &block.transactions)?;
-        self.relations.insert(hash, parents)?;
-        ReachabilityTree::new(&self.reachability).add_dag_block(
-            hash,
-            dk_data.selected_parent,
-            parents,
-        )?;
-        self.ghostdag.insert(hash, &dk_data)?;
-        let current_tips = self.tips.add_tip(hash, parents)?;
-        self.statuses.set(hash, BlockStatus::StatusUTXOValid)?;
-
+        let commitment = self
+            .storage
+            .utxo_commitments
+            .get(hash)?
+            .unwrap_or_default();
         self.virtual_state.set(&VirtualState {
             parents: current_tips,
-            daa_score: block.header.daa_score,
-            bits: block.header.bits,
-            past_median_time: block.header.timestamp,
-            ghostdag_data: dk_data,
-            utxo_commitment: new_commitment,
+            daa_score: tip_header.daa_score,
+            bits: next_bits,
+            past_median_time,
+            ghostdag_data,
+            utxo_commitment: commitment,
         })?;
+
+        let _ = PruningProcessor::new(&self.storage, &self.params)
+            .check_pruning_ready(virtual_selected_parent, tip_header.daa_score)?;
+        self.pipeline_monitor.inc_pruning();
 
         let _note = Notification::BlockAdded { hash };
         Ok(hash)
+    }
+
+    /// Submits `block`, queueing it in [`DepsManager`] if a parent is missing and
+    /// draining any ready orphan children once `block` is accepted.
+    pub fn submit_block_or_queue_orphan(&self, block: &Block) -> Result<Vec<Hash>, ConsensusError> {
+        match self.submit_block(block) {
+            Ok(accepted_hash) => {
+                let mut accepted = vec![accepted_hash];
+                let mut queue = std::collections::VecDeque::from(
+                    self.deps_manager.take_ready_children(accepted_hash),
+                );
+                while let Some(child) = queue.pop_front() {
+                    if let Ok(ch) = self.submit_block(&child) {
+                        accepted.push(ch);
+                        for next in self.deps_manager.take_ready_children(ch) {
+                            queue.push_back(next);
+                        }
+                    }
+                }
+                Ok(accepted)
+            }
+            Err(ConsensusError::MissingParent(missing)) => {
+                self.deps_manager.register_orphan(missing, block.clone());
+                self.pipeline_monitor.inc_orphans();
+                Err(ConsensusError::MissingParent(missing))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Returns `true` if a block with `hash` has been accepted.
@@ -356,6 +466,69 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
     /// Returns the block status for `hash`, if any.
     pub fn get_block_status(&self, hash: Hash) -> Result<Option<BlockStatus>, ConsensusError> {
         Ok(self.statuses.get(hash)?)
+    }
+
+    /// Returns the per-block [`jio_consensus_core::utxo::utxo_diff::UtxoDiff`] for `hash`, if any.
+    pub fn get_utxo_diff(
+        &self,
+        hash: Hash,
+    ) -> Result<Option<jio_consensus_core::utxo::utxo_diff::UtxoDiff>, ConsensusError> {
+        Ok(self.utxo_diffs.get(hash)?)
+    }
+
+    /// Returns direct child hashes for `hash`.
+    pub fn get_children(&self, hash: Hash) -> Result<Vec<Hash>, ConsensusError> {
+        Ok(self.relations.get_children(hash)?)
+    }
+
+    fn compute_next_window_state(
+        &self,
+        tip_header: &Header,
+        tip_hash: Hash,
+    ) -> Result<(u32, u64), ConsensusError> {
+        let pmt_len = self
+            .params
+            .past_median_time_window_size(tip_header.daa_score)
+            .max(1);
+        let daa_len = self
+            .params
+            .difficulty_window_size(tip_header.daa_score)
+            .max(1);
+
+        let samples = collect_dag_daa_and_pmt_windows(
+            &self.headers,
+            &self.ghostdag,
+            tip_hash,
+            daa_len,
+            pmt_len,
+        )?;
+
+        let past_median_time =
+            calc_past_median_time(&samples.pmt_timestamps, self.params.genesis.timestamp);
+
+        let daa_count = samples
+            .daa_timestamps
+            .len()
+            .min(samples.daa_targets.len())
+            .min(daa_len);
+        let next_bits = if daa_count >= 2 {
+            calc_next_difficulty_bits(
+                &samples.daa_timestamps[..daa_count],
+                &samples.daa_targets[..daa_count],
+                self.params.target_time_per_block,
+                self.params.max_difficulty_target,
+            )
+            .unwrap_or(tip_header.bits)
+        } else {
+            tip_header.bits
+        };
+
+        Ok((next_bits, past_median_time))
+    }
+
+    /// Returns the block subsidy in sompi at `daa_score`.
+    pub fn calc_block_subsidy(&self, daa_score: u64) -> u64 {
+        calc_block_subsidy(&self.params, daa_score)
     }
 
     /// Returns the underlying key-value store handle.

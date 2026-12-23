@@ -11,8 +11,16 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+jio-addresses.workspace = true
 jio-consensus-core.workspace = true
+jio-consensus-notify.workspace = true
+jio-core.workspace = true
 jio-daemon.workspace = true
 jio-database.workspace = true
+jio-grpc-server.workspace = true
+jio-index-core.workspace = true
+jio-notify.workspace = true
 jio-rpc-core.workspace = true
+jio-utils.workspace = true
+jio-utils-alloc.workspace = true
 jio-wrpc-server.workspace = true

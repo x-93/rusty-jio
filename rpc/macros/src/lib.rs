@@ -13,6 +13,7 @@ macro_rules! dispatch_rpc_request {
                 .get_block_dag_info()
                 .map(RpcResponse::GetBlockDagInfo),
             RpcRequest::GetBlock(r) => $service.get_block(r).map(RpcResponse::GetBlock),
+            RpcRequest::GetBlocks(r) => $service.get_blocks(r).map(RpcResponse::GetBlocks),
             RpcRequest::SubmitBlock(r) => $service.submit_block(r).map(RpcResponse::SubmitBlock),
             RpcRequest::GetBlockTemplate(r) => $service
                 .get_block_template(r)
@@ -20,9 +21,29 @@ macro_rules! dispatch_rpc_request {
             RpcRequest::SubmitTransaction(r) => $service
                 .submit_transaction(r)
                 .map(RpcResponse::SubmitTransaction),
+            RpcRequest::GetTransaction(r) => $service
+                .get_transaction(r)
+                .map(RpcResponse::GetTransaction),
             RpcRequest::GetBalancesByAddresses(r) => $service
                 .get_balances_by_addresses(r)
                 .map(RpcResponse::GetBalancesByAddresses),
+            RpcRequest::GetUtxosByAddresses(r) => $service
+                .get_utxos_by_addresses(r)
+                .map(RpcResponse::GetUtxosByAddresses),
+            RpcRequest::GetCoinSupply => $service.get_coin_supply().map(RpcResponse::GetCoinSupply),
+            RpcRequest::GetBlockReward => {
+                $service.get_block_reward().map(RpcResponse::GetBlockReward)
+            }
+            RpcRequest::GetHalving => $service.get_halving().map(RpcResponse::GetHalving),
+            RpcRequest::GetFeeEstimate => {
+                $service.get_fee_estimate().map(RpcResponse::GetFeeEstimate)
+            }
+            RpcRequest::EstimateNetworkHashesPerSecond(r) => $service
+                .estimate_network_hashes_per_second(r)
+                .map(RpcResponse::EstimateNetworkHashesPerSecond),
+            RpcRequest::GetTransactionsByAddresses(r) => $service
+                .get_transactions_by_addresses(r)
+                .map(RpcResponse::GetTransactionsByAddresses),
             RpcRequest::GetMempoolEntries => $service
                 .get_mempool_entries()
                 .map(RpcResponse::GetMempoolEntries),

@@ -69,8 +69,6 @@ pub enum DatabaseStorePrefixes {
     VirtualUtxoset = 27,
     /// Virtual processor state.
     VirtualState = 28,
-    /// DAGKNIGHT adaptive k-cluster ordering metadata.
-    DagKnight = 29,
 
     // ---- Decomposed reachability stores ----
     /// Reachability tree children.
@@ -140,7 +138,6 @@ impl DatabaseStorePrefixes {
             26 => Some(Self::UtxoMultisets),
             27 => Some(Self::VirtualUtxoset),
             28 => Some(Self::VirtualState),
-            29 => Some(Self::DagKnight),
             30 => Some(Self::ReachabilityTreeChildren),
             31 => Some(Self::ReachabilityFutureCoveringSet),
             124 => Some(Self::MultiConsensusMetadata),
@@ -207,7 +204,6 @@ impl AsRef<[u8]> for DatabaseStorePrefixes {
             Self::UtxoMultisets => &[Self::UtxoMultisets as u8],
             Self::VirtualUtxoset => &[Self::VirtualUtxoset as u8],
             Self::VirtualState => &[Self::VirtualState as u8],
-            Self::DagKnight => &[Self::DagKnight as u8],
             Self::ReachabilityTreeChildren => &[Self::ReachabilityTreeChildren as u8],
             Self::ReachabilityFutureCoveringSet => &[Self::ReachabilityFutureCoveringSet as u8],
             Self::MultiConsensusMetadata => &[Self::MultiConsensusMetadata as u8],
@@ -245,8 +241,8 @@ mod tests {
             "DatabaseStorePrefixes is expected to have the same memory layout of u8"
         );
         assert_eq!(
-            DatabaseStorePrefixes::try_from(u8::from(DatabaseStorePrefixes::DagKnight)),
-            Ok(DatabaseStorePrefixes::DagKnight)
+            DatabaseStorePrefixes::try_from(u8::from(DatabaseStorePrefixes::Ghostdag)),
+            Ok(DatabaseStorePrefixes::Ghostdag)
         );
         assert_eq!(DatabaseStorePrefixes::try_from(200), Err(200));
     }

@@ -1,5 +1,7 @@
 //! Wallet core: encrypted key storage, PQ/hybrid account management, and tx building.
 
+pub mod storage;
+
 use blake3::Hasher;
 use borsh::{BorshDeserialize, BorshSerialize};
 use jio_addresses::{Address, Prefix};

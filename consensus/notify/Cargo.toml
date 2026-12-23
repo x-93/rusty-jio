@@ -10,6 +10,8 @@ description = "Consensus event notifications and collector traits for rusty-jio"
 
 [dependencies]
 jio-consensus-core.workspace = true
+jio-core.workspace = true
+jio-utils.workspace = true
 
 [lints]
 workspace = true

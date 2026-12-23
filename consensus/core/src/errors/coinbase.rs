@@ -2,6 +2,9 @@
 
 use std::fmt;
 
+/// Result alias for coinbase validation operations.
+pub type CoinbaseResult<T> = Result<T, CoinbaseError>;
+
 /// Errors produced when validating or decoding a coinbase transaction payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoinbaseError {
@@ -26,6 +29,14 @@ pub enum CoinbaseError {
         /// Remaining payload bytes available.
         remaining: usize,
     },
+    /// Script public key length exceeds network maximum.
+    PayloadScriptPublicKeyLenAboveMax(usize, u8),
+    /// Coinbase payload length is below minimum header length.
+    PayloadLenBelowMin(usize, usize),
+    /// Coinbase payload length exceeds maximum allowed length.
+    PayloadLenAboveMax(usize, usize),
+    /// Coinbase payload is too short to contain the declared script public key.
+    PayloadCantContainScriptPublicKey(usize, usize),
 }
 
 impl fmt::Display for CoinbaseError {
@@ -43,6 +54,20 @@ impl fmt::Display for CoinbaseError {
             } => write!(
                 f,
                 "coinbase script length {declared} exceeds remaining {remaining} bytes"
+            ),
+            Self::PayloadScriptPublicKeyLenAboveMax(actual, max) => write!(
+                f,
+                "coinbase script public key length {actual} exceeds maximum {max}"
+            ),
+            Self::PayloadLenBelowMin(actual, min) => {
+                write!(f, "coinbase payload length {actual} is below minimum {min}")
+            }
+            Self::PayloadLenAboveMax(actual, max) => {
+                write!(f, "coinbase payload length {actual} exceeds maximum {max}")
+            }
+            Self::PayloadCantContainScriptPublicKey(actual, needed) => write!(
+                f,
+                "coinbase payload length {actual} cannot contain script public key requiring {needed} bytes"
             ),
         }
     }

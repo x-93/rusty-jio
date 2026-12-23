@@ -94,3 +94,33 @@ fn reachability_reindexes_cleanly_when_interval_slack_exhausted() {
         }
     }
 }
+
+#[test]
+fn reachability_handles_1500_deep_chain_without_stack_overflow() {
+    let store = Arc::new(MemoryStore::default());
+    let reachability = DbReachabilityStore::new(store, CachePolicy::default());
+    let tree = ReachabilityTree::new(&reachability);
+    let inquirer = ReachabilityInquirer::new(&reachability);
+
+    let genesis = Hash::from_u64_word(1);
+    tree.init_origin(genesis).expect("origin");
+
+    let mut prev = genesis;
+    for i in 2_u64..=1_500 {
+        let h = Hash::from_u64_word(i);
+        tree.add_dag_block(h, prev, &[prev])
+            .expect("add deep block");
+        prev = h;
+    }
+
+    assert!(
+        inquirer
+            .is_chain_ancestor_of(genesis, Hash::from_u64_word(1_500))
+            .expect("genesis->1500")
+    );
+    assert!(
+        inquirer
+            .is_chain_ancestor_of(Hash::from_u64_word(500), Hash::from_u64_word(1_500))
+            .expect("500->1500")
+    );
+}

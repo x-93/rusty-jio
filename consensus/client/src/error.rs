@@ -1,20 +1,11 @@
-//! Client consensus errors.
+use thiserror::Error;
 
-use std::fmt;
-
-/// Errors returned by client-side consensus models.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Error {
-    /// Invalid input or outpoint payload.
-    InvalidInput(String),
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum ClientError {
+    #[error("consensus core error: {0}")]
+    ConsensusCore(String),
+    #[error("invalid hex string: {0}")]
+    InvalidHex(String),
+    #[error("signing error: {0}")]
+    Signing(String),
 }
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidInput(msg) => write!(f, "invalid consensus client input: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}

@@ -3,18 +3,19 @@
 pub mod batch;
 pub mod session;
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use jio_consensus::consensus::ConsensusEngine;
 use jio_consensus::errors::ConsensusError;
 use jio_consensus_core::block::Block;
 use jio_consensus_core::blockstatus::BlockStatus;
-use jio_consensus_core::config::params::NetworkParams;
+use jio_consensus_core::config::params::Params;
 use jio_consensus_core::header::Header;
 use jio_consensus_notify::notification::Notification;
 use jio_database::KeyValueStore;
 use jio_hashes::Hash;
 use jio_index_processor::IndexProcessor;
+use jio_mining::mempool::Mempool;
 use jio_notify::notifier::NotificationHub;
 use jio_notify::scope::Scope;
 
@@ -22,10 +23,11 @@ use crate::batch::ConsensusBatch;
 use crate::session::ConsensusSession;
 
 /// Top-level coordinator wrapping [`ConsensusEngine`], optional [`IndexProcessor`],
-/// and [`NotificationHub`].
+/// optional [`Mempool`] pruning, and [`NotificationHub`].
 pub struct ConsensusManager<S: KeyValueStore> {
     engine: Arc<ConsensusEngine<S>>,
     index_processor: Option<Arc<IndexProcessor<S>>>,
+    mempool: Option<Arc<RwLock<Mempool>>>,
     notifier: Option<Arc<NotificationHub>>,
 }
 
@@ -38,8 +40,15 @@ impl<S: KeyValueStore> ConsensusManager<S> {
         Self {
             engine,
             index_processor,
+            mempool: None,
             notifier,
         }
+    }
+
+    /// Attaches a [`Mempool`] so confirmed transactions are pruned automatically on block acceptance.
+    pub fn with_mempool(mut self, mempool: Arc<RwLock<Mempool>>) -> Self {
+        self.mempool = Some(mempool);
+        self
     }
 
     pub fn engine(&self) -> &Arc<ConsensusEngine<S>> {
@@ -56,8 +65,20 @@ impl<S: KeyValueStore> ConsensusManager<S> {
 
     pub fn submit_block(&self, block: &Block) -> Result<Hash, ConsensusError> {
         let hash = self.engine.submit_block(block)?;
-        if let Some(ref _idx) = self.index_processor {
-            // Index processor syncs UTXO changes when virtual state advances.
+        if let Some(ref idx) = self.index_processor
+            && let Some(diff) = self.engine.get_utxo_diff(hash)?
+        {
+            idx.process_utxo_diff(&diff)?;
+        }
+        if let Some(ref mempool) = self.mempool
+            && let Ok(mut guard) = mempool.write()
+        {
+            let confirmed: Vec<Hash> = block
+                .transactions
+                .iter()
+                .map(jio_consensus_core::hashing::tx::id)
+                .collect();
+            guard.remove_transactions(&confirmed);
         }
         if let Some(ref hub) = self.notifier {
             let note = Notification::BlockAdded { hash };
@@ -87,7 +108,7 @@ impl<S: KeyValueStore> ConsensusManager<S> {
         self.engine.get_block_status(hash)
     }
 
-    pub fn params(&self) -> &NetworkParams {
+    pub fn params(&self) -> &Params {
         self.engine.params()
     }
 }
@@ -95,13 +116,13 @@ impl<S: KeyValueStore> ConsensusManager<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jio_consensus_core::config::params::NetworkParams;
+    use jio_consensus_core::config::params::Params;
     use jio_consensus_core::network::{NetworkId, NetworkType};
     use jio_database::MemoryStore;
 
     #[test]
     fn consensus_manager_exposes_genesis_and_session() {
-        let params = NetworkParams::from_network(NetworkId::new(NetworkType::Devnet));
+        let params = Params::from(NetworkId::new(NetworkType::Devnet));
         let genesis = params.genesis.hash;
         let engine = Arc::new(ConsensusEngine::new(params, MemoryStore::default()).unwrap());
         let hub = Arc::new(NotificationHub::new());

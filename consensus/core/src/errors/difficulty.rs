@@ -2,6 +2,9 @@
 
 use std::fmt;
 
+/// Result alias for difficulty calculation operations.
+pub type DifficultyResult<T> = Result<T, DifficultyError>;
+
 /// Errors produced by difficulty adjustment calculations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DifficultyError {
@@ -11,6 +14,10 @@ pub enum DifficultyError {
     InvalidCompactBits(u32),
     /// Computed target exceeds the network's maximum allowed target.
     TargetExceedsNetworkMax,
+    /// Window size is below the minimum required for hashrate estimation.
+    UnderMinWindowSizeAllowed(usize, usize),
+    /// All timestamps in the difficulty window are identical.
+    EmptyTimestampRange,
 }
 
 impl fmt::Display for DifficultyError {
@@ -23,6 +30,10 @@ impl fmt::Display for DifficultyError {
             Self::TargetExceedsNetworkMax => {
                 f.write_str("difficulty target exceeds network maximum target")
             }
+            Self::UnderMinWindowSizeAllowed(actual, min) => {
+                write!(f, "window size {actual} is below minimum allowed {min}")
+            }
+            Self::EmptyTimestampRange => f.write_str("difficulty window has empty timestamp range"),
         }
     }
 }

@@ -2,22 +2,35 @@
 
 pub mod cpu_miner;
 
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use jio_addressmanager::AddressManager;
 use jio_connectionmanager::{ConnectionConfig, ConnectionManager};
 use jio_consensus::consensus::ConsensusEngine;
-use jio_consensus_core::config::params::NetworkParams;
+use jio_consensus_core::config::params::Params;
 use jio_consensus_core::network::NetworkId;
 use jio_consensusmanager::ConsensusManager;
-use jio_database::{KeyValueStore, MemoryStore};
+use jio_core::time::unix_now;
+use jio_database::{DiskStore, KeyValueStore, MemoryStore};
 use jio_hashes::Hash;
+use jio_index_processor::IndexProcessor;
 use jio_mining::mempool::Mempool;
 use jio_notify::notifier::NotificationHub;
+use jio_p2p::common::ProtocolVersion;
+use jio_p2p::core::hub::Hub;
+use jio_p2p::core::peer::Peer;
+use jio_p2p::core::{VersionMessage, read_frame, write_frame};
+use jio_p2p::handshake::{perform_initiator_handshake, perform_responder_handshake};
 use jio_perf_monitor::PerfCounters;
+use jio_protocol_flows::flow_context::FlowContext;
+use jio_protocol_flows::flow_trait::Flow;
+use jio_protocol_flows::v6::V6FlowRouter;
 use jio_rpc_core::RpcApi;
 use jio_rpc_core::model::GetBlockTemplateRequest;
 use jio_rpc_service::RpcCoreService;
+use jio_tower::counters::TowerCounters;
 use jio_utxoindex::UtxoIndex;
 use thiserror::Error;
 
@@ -56,21 +69,35 @@ impl Default for NodeConfig {
     }
 }
 
-/// Embedded full-node runtime combining consensus, mempool, UTXO index, peer managers, and RPC.
+/// Embedded full-node runtime combining consensus, mempool, UTXO index, peer managers, P2P flows, and RPC.
 pub struct JiopadNode<S: KeyValueStore> {
     pub consensus_manager: Arc<ConsensusManager<S>>,
+    pub index_processor: Option<Arc<IndexProcessor<S>>>,
     pub mempool: Arc<RwLock<Mempool>>,
     pub utxo_index: Option<Arc<UtxoIndex<S>>>,
     pub address_manager: Arc<AddressManager<S>>,
     pub connection_manager: Arc<ConnectionManager<S>>,
     pub notifier: Arc<NotificationHub>,
+    pub hub: Arc<Hub>,
+    pub flow_context: Arc<FlowContext<S>>,
     pub perf: Arc<PerfCounters>,
+    pub rpc_counters: Arc<TowerCounters>,
     pub rpc: Arc<RpcCoreService<S>>,
 }
 
 impl JiopadNode<MemoryStore> {
     pub fn new_in_memory(config: NodeConfig) -> Result<Self, DaemonError> {
         Self::with_stores(config, MemoryStore::default(), MemoryStore::default())
+    }
+}
+
+impl JiopadNode<DiskStore> {
+    /// Opens a persistent disk-backed [`JiopadNode`] under `dir` (`consensus/` and `meta/`).
+    pub fn open_disk(config: NodeConfig, dir: impl AsRef<Path>) -> Result<Self, DaemonError> {
+        let base = dir.as_ref();
+        let consensus_store = DiskStore::open(base.join("consensus"))?;
+        let meta_store = DiskStore::open(base.join("meta"))?;
+        Self::with_stores(config, consensus_store, meta_store)
     }
 }
 
@@ -81,14 +108,9 @@ impl<S: KeyValueStore> JiopadNode<S> {
         aux_store: S,
     ) -> Result<Self, DaemonError> {
         let shared_store = Arc::new(aux_store);
-        let params = NetworkParams::from_network(config.network);
+        let params = Params::from(config.network);
         let engine = Arc::new(ConsensusEngine::new(params, consensus_store)?);
         let notifier = Arc::new(NotificationHub::new());
-        let consensus_manager = Arc::new(ConsensusManager::new(
-            engine,
-            None,
-            Some(Arc::clone(&notifier)),
-        ));
         let mempool = Arc::new(RwLock::new(Mempool::new(
             config.max_block_mass,
             config.min_fee_per_gram,
@@ -98,10 +120,24 @@ impl<S: KeyValueStore> JiopadNode<S> {
         } else {
             None
         };
+        let index_processor = utxo_index
+            .as_ref()
+            .map(|idx| Arc::new(IndexProcessor::new(Arc::clone(idx))));
+        let consensus_manager = Arc::new(
+            ConsensusManager::new(engine, index_processor.clone(), Some(Arc::clone(&notifier)))
+                .with_mempool(Arc::clone(&mempool)),
+        );
         let address_manager = Arc::new(AddressManager::new(shared_store, 1_024));
         let connection_manager = Arc::new(ConnectionManager::new(
             ConnectionConfig::default(),
             Arc::clone(&address_manager),
+        ));
+        let hub = Arc::new(Hub::new(64));
+        let flow_context = Arc::new(FlowContext::new(
+            Arc::clone(&consensus_manager),
+            Arc::clone(&mempool),
+            Arc::clone(&address_manager),
+            Arc::clone(&hub),
         ));
         let rpc = Arc::new(RpcCoreService::new(
             config.p2p_id,
@@ -112,16 +148,92 @@ impl<S: KeyValueStore> JiopadNode<S> {
             Some(Arc::clone(&notifier)),
         ));
         let perf = Arc::new(PerfCounters::new());
+        let rpc_counters = Arc::new(TowerCounters::default());
         Ok(Self {
-            consensus_manager: Arc::clone(&consensus_manager),
+            consensus_manager,
+            index_processor,
             mempool,
             utxo_index,
             address_manager,
             connection_manager,
             notifier,
+            hub,
+            flow_context,
             perf,
+            rpc_counters,
             rpc,
         })
+    }
+
+    fn local_version(&self) -> VersionMessage {
+        VersionMessage {
+            protocol_version: ProtocolVersion::V6,
+            services: 1,
+            timestamp_ms: unix_now(),
+            network: self.consensus_manager.params().network_name(),
+            user_agent: format!("rusty-jio/{}", env!("CARGO_PKG_VERSION")),
+            disable_relay_tx: false,
+            subnetwork_id: None,
+        }
+    }
+
+    fn run_peer_flow_loop(
+        &self,
+        stream: &mut TcpStream,
+        peer_addr: SocketAddr,
+        is_outbound: bool,
+        outcome: jio_p2p::handshake::HandshakeOutcome,
+    ) -> Result<(), String> {
+        let peer = Peer::new(
+            peer_addr,
+            outcome.negotiated_version,
+            outcome.peer_version.user_agent.clone(),
+            is_outbound,
+            outcome.peer_version.services,
+        );
+        self.hub
+            .register_peer(peer)
+            .map_err(|e| format!("hub register failed: {e}"))?;
+        let _ = self.connection_manager.register_peer(
+            peer_addr,
+            is_outbound,
+            outcome.peer_version.user_agent,
+            outcome.negotiated_version as u32,
+        );
+
+        let router = V6FlowRouter::new(Arc::clone(&self.flow_context), peer_addr);
+        while let Ok(msg) = read_frame(stream) {
+            if let Ok(replies) = router.handle_message(msg) {
+                for reply in replies {
+                    if write_frame(stream, &reply).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        self.hub.unregister_peer(peer_addr);
+        self.connection_manager.unregister_peer(peer_addr);
+        Ok(())
+    }
+
+    /// Serves an inbound P2P TCP peer connection using [`perform_responder_handshake`] and [`V6FlowRouter`].
+    pub fn serve_p2p_peer(
+        &self,
+        stream: &mut TcpStream,
+        peer_addr: SocketAddr,
+    ) -> Result<(), String> {
+        let outcome = perform_responder_handshake(stream, &self.local_version())
+            .map_err(|e| format!("p2p handshake failed: {e}"))?;
+        self.run_peer_flow_loop(stream, peer_addr, false, outcome)
+    }
+
+    /// Connects to an outbound P2P peer using [`perform_initiator_handshake`] and runs [`V6FlowRouter`].
+    pub fn connect_p2p_peer(&self, peer_addr: SocketAddr) -> Result<(), String> {
+        let mut stream =
+            TcpStream::connect(peer_addr).map_err(|e| format!("p2p connect failed: {e}"))?;
+        let outcome = perform_initiator_handshake(&mut stream, &self.local_version())
+            .map_err(|e| format!("p2p outbound handshake failed: {e}"))?;
+        self.run_peer_flow_loop(&mut stream, peer_addr, true, outcome)
     }
 
     /// Requests a block template, solves PoW on CPU, and submits it to consensus.
@@ -155,7 +267,7 @@ mod tests {
     fn jiopad_node_boots_and_mines_genesis_child_on_devnet() {
         let node = JiopadNode::new_in_memory(NodeConfig::default()).unwrap();
         let addr = Address::from_pq_pubkey(Prefix::Testnet, 0x02, b"miner-pubkey").encode();
-        let mined = node.mine_one_block(&addr, 50_000).unwrap();
+        let mined = node.mine_one_block(&addr, 5_000_000).unwrap();
         assert!(mined.is_some());
         let dag = node.rpc.get_block_dag_info().unwrap();
         assert_eq!(dag.tip_hashes, vec![mined.unwrap()]);

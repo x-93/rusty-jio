@@ -1,19 +1,382 @@
-//! Difficulty adjustment algorithm (DAA) target and compact `bits` calculation.
+use crate::model::stores::{
+    block_window_cache::BlockWindowHeap,
+    ghostdag::{GhostdagData, GhostdagStoreReader},
+    headers::HeaderStoreReader,
+};
+use jio_consensus_core::{
+    BlockHashSet, BlueWorkType,
+    config::params::MIN_DIFFICULTY_WINDOW_LEN,
+    errors::difficulty::{DifficultyError, DifficultyResult},
+};
+use jio_math::{Uint256, Uint320};
+use std::{
+    cmp::{Ordering, max},
+    iter::once_with,
+    ops::Deref,
+    sync::Arc,
+};
 
-use jio_consensus_core::errors::difficulty::DifficultyError;
-use jio_math::U256;
-use jio_pow::target_to_compact;
+use super::ghostdag::ordering::SortableBlock;
+use itertools::Itertools;
+
+trait DifficultyManagerExtension {
+    fn headers_store(&self) -> &dyn HeaderStoreReader;
+
+    #[inline]
+    #[must_use]
+    fn internal_calc_daa_score(
+        &self,
+        ghostdag_data: &GhostdagData,
+        mergeset_non_daa: &BlockHashSet,
+    ) -> u64 {
+        let sp_daa_score = self
+            .headers_store()
+            .get_daa_score(ghostdag_data.selected_parent)
+            .unwrap();
+        sp_daa_score + (ghostdag_data.mergeset_size() - mergeset_non_daa.len()) as u64
+    }
+
+    fn get_difficulty_blocks(&self, window: &BlockWindowHeap) -> Vec<DifficultyBlock> {
+        window
+            .iter()
+            .map(|item| {
+                let data = self
+                    .headers_store()
+                    .get_compact_header_data(item.0.hash)
+                    .unwrap();
+                DifficultyBlock {
+                    timestamp: data.timestamp,
+                    bits: data.bits,
+                    sortable_block: item.0,
+                }
+            })
+            .collect()
+    }
+
+    fn internal_estimate_network_hashes_per_second(
+        &self,
+        window: &BlockWindowHeap,
+    ) -> DifficultyResult<u64> {
+        // TODO: perhaps move this const
+        const MIN_WINDOW_SIZE: usize = 1000;
+        let window_size = window.len();
+        if window_size < MIN_WINDOW_SIZE {
+            return Err(DifficultyError::UnderMinWindowSizeAllowed(
+                window_size,
+                MIN_WINDOW_SIZE,
+            ));
+        }
+        let difficulty_blocks = self.get_difficulty_blocks(window);
+        let (min_ts, max_ts) = difficulty_blocks
+            .iter()
+            .map(|x| x.timestamp)
+            .minmax()
+            .into_option()
+            .unwrap();
+        if min_ts == max_ts {
+            return Err(DifficultyError::EmptyTimestampRange);
+        }
+        let window_duration = (max_ts - min_ts) / 1000; // Divided by 1000 to convert milliseconds to seconds
+        if window_duration == 0 {
+            return Ok(0);
+        }
+
+        let (min_blue_work, max_blue_work) = difficulty_blocks
+            .iter()
+            .map(|x| x.sortable_block.blue_work)
+            .minmax()
+            .into_option()
+            .unwrap();
+
+        Ok(((max_blue_work - min_blue_work) / window_duration).as_u64())
+    }
+
+    #[inline]
+    fn check_min_difficulty_window_len(
+        #[allow(dead_code)]
+    difficulty_window_size: usize,
+        min_difficulty_window_len: usize,
+    ) {
+        assert!(
+            MIN_DIFFICULTY_WINDOW_LEN <= min_difficulty_window_len
+                && min_difficulty_window_len <= difficulty_window_size,
+            "min_difficulty_window_len {} is expected to fit within {}..={}",
+            min_difficulty_window_len,
+            MIN_DIFFICULTY_WINDOW_LEN,
+            difficulty_window_size
+        );
+    }
+}
+
+/// A difficulty manager conforming to the legacy golang implementation
+/// based on full, hence un-sampled, windows
+#[derive(Clone)]
+pub struct FullDifficultyManager<T: HeaderStoreReader> {
+    headers_store: Arc<T>,
+    genesis_bits: u32,
+    max_difficulty_target: Uint320,
+    #[allow(dead_code)]
+    difficulty_window_size: usize,
+    min_difficulty_window_len: usize,
+    target_time_per_block: u64,
+}
+
+impl<T: HeaderStoreReader> FullDifficultyManager<T> {
+    pub fn new(
+        headers_store: Arc<T>,
+        genesis_bits: u32,
+        max_difficulty_target: Uint256,
+        #[allow(dead_code)]
+    difficulty_window_size: usize,
+        min_difficulty_window_len: usize,
+        target_time_per_block: u64,
+    ) -> Self {
+        Self::check_min_difficulty_window_len(difficulty_window_size, min_difficulty_window_len);
+        Self {
+            headers_store,
+            genesis_bits,
+            max_difficulty_target: max_difficulty_target.into(),
+            difficulty_window_size,
+            min_difficulty_window_len,
+            target_time_per_block,
+        }
+    }
+
+    pub fn calc_daa_score_and_mergeset_non_daa_blocks<'a>(
+        &'a self,
+        window: &BlockWindowHeap,
+        ghostdag_data: &GhostdagData,
+        store: &'a (impl GhostdagStoreReader + ?Sized),
+    ) -> (u64, BlockHashSet) {
+        // If the window is empty, all the mergeset goes in the non-DAA set, hence a default lowest block with maximum blue work.
+        let default_lowest_block = SortableBlock {
+            hash: Default::default(),
+            blue_work: BlueWorkType::MAX,
+        };
+        let window_lowest_block = window
+            .peek()
+            .map(|x| &x.0)
+            .unwrap_or_else(|| &default_lowest_block);
+        let mergeset_non_daa: BlockHashSet = ghostdag_data
+            .ascending_mergeset_without_selected_parent(store)
+            .chain(once_with(|| {
+                let selected_parent_hash = ghostdag_data.selected_parent;
+                SortableBlock {
+                    hash: selected_parent_hash,
+                    blue_work: store
+                        .get_blue_work(selected_parent_hash)
+                        .unwrap_or_default(),
+                }
+            }))
+            .take_while(|sortable_block| sortable_block < window_lowest_block)
+            .map(|sortable_block| sortable_block.hash)
+            .collect();
+
+        (
+            self.internal_calc_daa_score(ghostdag_data, &mergeset_non_daa),
+            mergeset_non_daa,
+        )
+    }
+
+    pub fn calculate_difficulty_bits(&self, window: &BlockWindowHeap) -> u32 {
+        let mut difficulty_blocks = self.get_difficulty_blocks(window);
+
+        // Until there are enough blocks for a valid calculation the difficulty should remain constant.
+        if difficulty_blocks.len() < self.min_difficulty_window_len {
+            return self.genesis_bits;
+        }
+
+        let (min_ts_index, max_ts_index) = difficulty_blocks
+            .iter()
+            .position_minmax()
+            .into_option()
+            .unwrap();
+
+        let min_ts = difficulty_blocks[min_ts_index].timestamp;
+        let max_ts = difficulty_blocks[max_ts_index].timestamp;
+
+        // We remove the minimal block because we want the average target for the internal window.
+        difficulty_blocks.swap_remove(min_ts_index);
+
+        // We need Uint320 to avoid overflow when summing and multiplying by the window size.
+        let difficulty_blocks_len = difficulty_blocks.len() as u64;
+        let targets_sum: Uint320 = difficulty_blocks
+            .into_iter()
+            .map(|diff_block| Uint320::from(Uint256::from_compact_target_bits(diff_block.bits)))
+            .sum();
+        let average_target = targets_sum / (difficulty_blocks_len);
+        let new_target = average_target * max(max_ts - min_ts, 1)
+            / (self.target_time_per_block * difficulty_blocks_len);
+        Uint256::try_from(new_target.min(self.max_difficulty_target))
+            .expect("max target < Uint256::MAX")
+            .compact_target_bits()
+    }
+
+    pub fn estimate_network_hashes_per_second(
+        &self,
+        window: &BlockWindowHeap,
+    ) -> DifficultyResult<u64> {
+        self.internal_estimate_network_hashes_per_second(window)
+    }
+}
+
+impl<T: HeaderStoreReader> DifficultyManagerExtension for FullDifficultyManager<T> {
+    fn headers_store(&self) -> &dyn HeaderStoreReader {
+        self.headers_store.deref()
+    }
+}
+
+/// A difficulty manager implementing [KIP-0004](https://github.com/jionet/kips/blob/master/kip-0004.md),
+/// so based on sampled windows
+#[derive(Clone)]
+pub struct SampledDifficultyManager<T: HeaderStoreReader> {
+    headers_store: Arc<T>,
+    genesis_bits: u32,
+    max_difficulty_target: Uint320,
+    #[allow(dead_code)]
+    difficulty_window_size: usize,
+    min_difficulty_window_len: usize,
+    difficulty_sample_rate: u64,
+    target_time_per_block: u64,
+}
+
+impl<T: HeaderStoreReader> SampledDifficultyManager<T> {
+    pub fn new(
+        headers_store: Arc<T>,
+        genesis_bits: u32,
+        max_difficulty_target: Uint256,
+        #[allow(dead_code)]
+    difficulty_window_size: usize,
+        min_difficulty_window_len: usize,
+        difficulty_sample_rate: u64,
+        target_time_per_block: u64,
+    ) -> Self {
+        Self::check_min_difficulty_window_len(difficulty_window_size, min_difficulty_window_len);
+        Self {
+            headers_store,
+            genesis_bits,
+            max_difficulty_target: max_difficulty_target.into(),
+            difficulty_window_size,
+            min_difficulty_window_len,
+            difficulty_sample_rate,
+            target_time_per_block,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn difficulty_full_window_size(&self) -> u64 {
+        self.difficulty_window_size as u64 * self.difficulty_sample_rate
+    }
+
+    /// Returns the DAA window lowest accepted blue score
+    #[inline]
+    #[must_use]
+    pub fn lowest_daa_blue_score(&self, ghostdag_data: &GhostdagData) -> u64 {
+        let difficulty_full_window_size = self.difficulty_full_window_size();
+        ghostdag_data.blue_score.max(difficulty_full_window_size) - difficulty_full_window_size
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn calc_daa_score(
+        &self,
+        ghostdag_data: &GhostdagData,
+        mergeset_non_daa: &BlockHashSet,
+    ) -> u64 {
+        self.internal_calc_daa_score(ghostdag_data, mergeset_non_daa)
+    }
+
+    pub fn calc_daa_score_and_mergeset_non_daa_blocks(
+        &self,
+        ghostdag_data: &GhostdagData,
+        store: &(impl GhostdagStoreReader + ?Sized),
+    ) -> (u64, BlockHashSet) {
+        let lowest_daa_blue_score = self.lowest_daa_blue_score(ghostdag_data);
+        let mergeset_non_daa: BlockHashSet = ghostdag_data
+            .unordered_mergeset()
+            .filter(|hash| store.get_blue_score(*hash).unwrap() < lowest_daa_blue_score)
+            .collect();
+        (
+            self.internal_calc_daa_score(ghostdag_data, &mergeset_non_daa),
+            mergeset_non_daa,
+        )
+    }
+
+    pub fn calculate_difficulty_bits(&self, window: &BlockWindowHeap) -> u32 {
+        // Note: this fn is duplicated (almost, see `* self.difficulty_sample_rate`) in Full and Sampled structs
+        // so some alternate calculation can be investigated here.
+        let mut difficulty_blocks = self.get_difficulty_blocks(window);
+
+        // Until there are enough blocks for a valid calculation the difficulty should remain constant.
+        if difficulty_blocks.len() < self.min_difficulty_window_len {
+            return self.genesis_bits;
+        }
+
+        let (min_ts_index, max_ts_index) = difficulty_blocks
+            .iter()
+            .position_minmax()
+            .into_option()
+            .unwrap();
+
+        let min_ts = difficulty_blocks[min_ts_index].timestamp;
+        let max_ts = difficulty_blocks[max_ts_index].timestamp;
+
+        // We remove the minimal block because we want the average target for the internal window.
+        difficulty_blocks.swap_remove(min_ts_index);
+
+        // We need Uint320 to avoid overflow when summing and multiplying by the window size.
+        let difficulty_blocks_len = difficulty_blocks.len() as u64;
+        let targets_sum: Uint320 = difficulty_blocks
+            .into_iter()
+            .map(|diff_block| Uint320::from(Uint256::from_compact_target_bits(diff_block.bits)))
+            .sum();
+        let average_target = targets_sum / difficulty_blocks_len;
+        let measured_duration = max(max_ts - min_ts, 1);
+        let expected_duration =
+            self.target_time_per_block * self.difficulty_sample_rate * difficulty_blocks_len; // This does differ from FullDifficultyManager version
+        let new_target = average_target * measured_duration / expected_duration;
+        Uint256::try_from(new_target.min(self.max_difficulty_target))
+            .expect("max target < Uint256::MAX")
+            .compact_target_bits()
+    }
+
+    pub fn estimate_network_hashes_per_second(
+        &self,
+        window: &BlockWindowHeap,
+    ) -> DifficultyResult<u64> {
+        self.internal_estimate_network_hashes_per_second(window)
+    }
+}
+
+impl<T: HeaderStoreReader> DifficultyManagerExtension for SampledDifficultyManager<T> {
+    fn headers_store(&self) -> &dyn HeaderStoreReader {
+        self.headers_store.deref()
+    }
+}
+
+pub fn calc_work(bits: u32) -> BlueWorkType {
+    let target = Uint256::from_compact_target_bits(bits);
+    // Source: https://github.com/bitcoin/bitcoin/blob/2e34374bf3e12b37b0c66824a6c998073cdfab01/src/chain.cpp#L131
+    // We need to compute 2**256 / (bnTarget+1), but we can't represent 2**256
+    // as it's too large for an arith_uint256. However, as 2**256 is at least as large
+    // as bnTarget+1, it is equal to ((2**256 - bnTarget - 1) / (bnTarget+1)) + 1,
+    // or ~bnTarget / (bnTarget+1) + 1.
+
+    if target.is_zero() || target == Uint256::MAX {
+        return BlueWorkType::from_u64(1);
+    }
+    let res = (!target / (target + 1)) + 1;
+    res.try_into().unwrap_or(BlueWorkType::MAX)
+}
 
 /// Computes the next compact difficulty `bits` over a DAA window of `(timestamps, targets)`.
-///
-/// Scales the window's average target by `actual_timespan / expected_timespan` (clamped to `[1/4, 4]`
-/// per step to prevent abrupt difficulty swings) and clamps to `[U256::ONE, max_target]`.
 pub fn calc_next_difficulty_bits(
     window_timestamps_ms: &[u64],
-    window_targets: &[U256],
+    window_targets: &[Uint256],
     target_block_time_ms: u64,
-    max_target: U256,
-) -> Result<u32, DifficultyError> {
+    max_target: Uint256,
+) -> DifficultyResult<u32> {
     if window_timestamps_ms.is_empty()
         || window_timestamps_ms.len() != window_targets.len()
         || target_block_time_ms == 0
@@ -21,104 +384,54 @@ pub fn calc_next_difficulty_bits(
         return Err(DifficultyError::OutOfRange);
     }
     if window_timestamps_ms.len() == 1 {
-        return Ok(target_to_compact(window_targets[0].min(max_target)));
+        return Ok(window_targets[0].min(max_target).compact_target_bits());
     }
 
-    let min_ts = *window_timestamps_ms.iter().min().expect("non-empty");
-    let max_ts = *window_timestamps_ms.iter().max().expect("non-empty");
-    let actual_ms = max_ts.saturating_sub(min_ts).max(1);
+    let (min_ts, max_ts) = window_timestamps_ms
+        .iter()
+        .copied()
+        .minmax()
+        .into_option()
+        .ok_or(DifficultyError::OutOfRange)?;
+    let actual_ms = max(max_ts.saturating_sub(min_ts), 1);
     let expected_ms = target_block_time_ms.saturating_mul((window_timestamps_ms.len() - 1) as u64);
 
-    // Clamp adjustment ratio to [0.25, 4.0] per step.
+    let targets_sum: Uint320 = window_targets.iter().copied().map(Uint320::from).sum();
+    let average_target = targets_sum / (window_targets.len() as u64);
     let clamped_actual = actual_ms
         .clamp(expected_ms / 4, expected_ms.saturating_mul(4))
         .max(1);
-
-    // Average upper 128 bits safely or scale first target when homogeneous; use u128 on top limbs.
-    let avg_target = average_targets(window_targets);
-    let scaled = scale_target(avg_target, clamped_actual, expected_ms.max(1));
-    let final_target = if scaled.is_zero() {
-        U256::ONE
-    } else {
-        scaled.min(max_target)
-    };
-    Ok(target_to_compact(final_target))
+    let new_target = average_target * clamped_actual / expected_ms.max(1);
+    let max_u320: Uint320 = max_target.into();
+    Ok(Uint256::try_from(new_target.min(max_u320))
+        .unwrap_or(max_target)
+        .compact_target_bits())
 }
 
-fn average_targets(targets: &[U256]) -> U256 {
-    let n = u128::try_from(targets.len()).unwrap_or(1).max(1);
-    let mut carry_limbs = [0_u128; 4];
-    for t in targets {
-        for (i, &limb) in t.as_limbs().iter().enumerate() {
-            carry_limbs[i] += u128::from(limb);
-        }
-    }
-    let mut rem = 0_u128;
-    let mut out = [0_u64; 4];
-    for i in (0..4).rev() {
-        let cur = (rem << 64) | carry_limbs[i];
-        out[i] = u64::try_from(cur / n).unwrap_or(u64::MAX);
-        rem = cur % n;
-    }
-    let mut le = [0_u8; 32];
-    for (i, limb) in out.iter().enumerate() {
-        le[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_le_bytes());
-    }
-    U256::from_le_bytes(le)
+#[derive(Eq)]
+struct DifficultyBlock {
+    timestamp: u64,
+    bits: u32,
+    sortable_block: SortableBlock,
 }
 
-fn scale_target(target: U256, num: u64, den: u64) -> U256 {
-    let num128 = u128::from(num);
-    let den128 = u128::from(den.max(1));
-    let limbs = target.as_limbs();
-
-    // Multiply 256-bit value by 64-bit `num` into 5 u64 limbs, then divide by `den`.
-    let mut prod = [0_u64; 5];
-    let mut carry = 0_u128;
-    for (i, &limb) in limbs.iter().enumerate() {
-        let val = u128::from(limb) * num128 + carry;
-        prod[i] = (val & u128::from(u64::MAX)) as u64;
-        carry = val >> 64;
+impl PartialEq for DifficultyBlock {
+    fn eq(&self, other: &Self) -> bool {
+        // If the sortable blocks are equal the timestamps and bits that are associated with the block are equal for sure.
+        self.sortable_block == other.sortable_block
     }
-    prod[4] = carry as u64;
-
-    let mut rem = 0_u128;
-    let mut q = [0_u64; 5];
-    for i in (0..5).rev() {
-        let cur = (rem << 64) | u128::from(prod[i]);
-        q[i] = u64::try_from(cur / den128).unwrap_or(u64::MAX);
-        rem = cur % den128;
-    }
-    if q[4] > 0 {
-        return U256::MAX;
-    }
-    let mut le = [0_u8; 32];
-    for (i, limb) in q[..4].iter().enumerate() {
-        le[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_le_bytes());
-    }
-    U256::from_le_bytes(le)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use jio_pow::compact_to_target;
+impl PartialOrd for DifficultyBlock {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
-    #[test]
-    fn difficulty_increases_when_blocks_too_fast_and_decreases_when_slow() {
-        let base_target = compact_to_target(0x1f00_ffff).expect("valid target");
-        let fast_ts = [1_000, 1_100, 1_200, 1_300];
-        let slow_ts = [1_000, 5_000, 9_000, 13_000];
-        let targets = [base_target; 4];
-
-        let fast_bits = calc_next_difficulty_bits(&fast_ts, &targets, 1_000, U256::MAX)
-            .expect("fast difficulty");
-        let slow_bits = calc_next_difficulty_bits(&slow_ts, &targets, 1_000, U256::MAX)
-            .expect("slow difficulty");
-
-        let fast_target = compact_to_target(fast_bits).expect("fast target");
-        let slow_target = compact_to_target(slow_bits).expect("slow target");
-        assert!(fast_target < base_target);
-        assert!(slow_target > base_target);
+impl Ord for DifficultyBlock {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.timestamp
+            .cmp(&other.timestamp)
+            .then_with(|| self.sortable_block.cmp(&other.sortable_block))
     }
 }

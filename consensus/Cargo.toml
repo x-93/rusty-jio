@@ -10,6 +10,7 @@ description = "Consensus engine, DAG stores, validation pipeline, and GHOSTDAG p
 
 [dependencies]
 borsh.workspace = true
+itertools.workspace = true
 jio-consensus-core.workspace = true
 jio-consensus-notify.workspace = true
 jio-core.workspace = true
@@ -20,6 +21,7 @@ jio-merkle.workspace = true
 jio-pow.workspace = true
 jio-quhash.workspace = true
 jio-txscript.workspace = true
+jio-utils.workspace = true
 
 [lints]
 workspace = true

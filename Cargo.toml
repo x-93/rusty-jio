@@ -19,6 +19,7 @@ members = [
     "consensus/notify",
     "consensus/pow",
     "consensus/wasm",
+    "apps/jio-wallet-web",
     "cli",
     "components/addressmanager",
     "components/connectionmanager",
@@ -30,6 +31,7 @@ members = [
     "jiopad",
     "metrics/core",
     "metrics/perf_monitor",
+    "miner",
     "mining",
     "mining/errors",
     "notify",
@@ -65,6 +67,7 @@ license = "MIT"
 authors = ["Rusty Jio Contributors"]
 repository = "https://github.com/x-93/rusty-jio"
 rust-version = "1.85"
+include = ["src/**/*.rs", "Cargo.toml"]
 
 [workspace.dependencies]
 jio-core = { path = "core" }
@@ -80,11 +83,9 @@ jio-txscript = { path = "crypto/txscript" }
 jio-txscript-errors = { path = "crypto/txscript/errors" }
 jio-database = { path = "database" }
 jio-consensus = { path = "consensus" }
-jio-consensus-client = { path = "consensus/client" }
 jio-consensus-core = { path = "consensus/core" }
 jio-consensus-notify = { path = "consensus/notify" }
 jio-pow = { path = "consensus/pow" }
-jio-consensus-wasm = { path = "consensus/wasm" }
 jio-wallet-keys = { path = "wallet/keys" }
 jio-notify = { path = "notify" }
 jio-index-core = { path = "indexes/core" }
@@ -105,27 +106,37 @@ jio-grpc-server = { path = "rpc/grpc/server" }
 jio-grpc-client = { path = "rpc/grpc/client" }
 jio-wrpc-server = { path = "rpc/wrpc/server" }
 jio-wrpc-client = { path = "rpc/wrpc/client" }
-jio-wrpc-proxy = { path = "rpc/wrpc/proxy" }
 jio-metrics-core = { path = "metrics/core" }
 jio-perf-monitor = { path = "metrics/perf_monitor" }
 jio-daemon = { path = "daemon" }
 jio-bip32 = { path = "wallet/bip32" }
 jio-wallet-core = { path = "wallet/core" }
-jio-pskt = { path = "wallet/pskt" }
-jio-cli = { path = "cli" }
 jio-simpa = { path = "simpa" }
 jio-rothschild = { path = "rothschild" }
 
 # External dependencies
 blake3 = "1.8"
 borsh = { version = "1.9", features = ["derive", "unstable__schema"] }
+criterion = "0.5"
 faster-hex = "0.10"
+itertools = "0.11"
+js-sys = "0.3"
 k256 = { version = "0.14", features = ["schnorr"] }
+malachite-base = "0.4"
+malachite-nz = "0.4"
 ml-dsa = { version = "0.1", features = ["zeroize"] }
+parking_lot = "0.12"
+rand_chacha = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde-wasm-bindgen = "0.6"
 slh-dsa = { version = "0.2", features = ["zeroize"] }
+smallvec = "1.13"
 thiserror = "2.0"
+wasm-bindgen = "0.2"
+workflow-core = "0.19"
+workflow-log = "0.19"
+workflow-wasm = "0.19"
 zeroize = { version = "1.9", features = ["derive"] }
 
 [workspace.lints.rust]

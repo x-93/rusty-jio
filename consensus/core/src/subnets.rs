@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 /// Byte length of a [`SubnetworkId`].
 pub const SUBNETWORK_ID_SIZE: usize = 20;
 
+/// Coinbase subnetwork identifier constant.
+pub const SUBNETWORK_ID_COINBASE: SubnetworkId = SubnetworkId::COINBASE;
+
 /// Errors raised when parsing or converting a [`SubnetworkId`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubnetworkConversionError {

@@ -1,5 +1,10 @@
-//! Notification connection handle.
+//! Connection handle for subscribing to consensus notifications.
 
-/// Logical subscriber connection identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ConnectionId(pub u64);
+use jio_utils::channel::Receiver;
+
+use crate::notification::Notification;
+
+pub struct ConsensusNotificationConnection {
+    pub id: u64,
+    pub receiver: Receiver<Notification>,
+}

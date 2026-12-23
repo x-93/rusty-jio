@@ -1,3 +1,6 @@
+pub mod ibd;
+
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -11,7 +14,7 @@ use jio_p2p::core::P2pMessage;
 use crate::flow_context::FlowContext;
 use crate::flow_trait::Flow;
 
-/// v5 protocol flow processor handling ping, address exchange, block relay, tx relay, and IBD.
+/// v5 protocol flow processor handling ping, address exchange, block relay, tx relay, orphan resolution, and IBD.
 pub struct V5FlowRouter<S: KeyValueStore> {
     ctx: Arc<FlowContext<S>>,
     peer_addr: SocketAddr,
@@ -23,17 +26,32 @@ impl<S: KeyValueStore> V5FlowRouter<S> {
     }
 
     fn handle_block(&self, block: Block) -> Result<Vec<P2pMessage>, P2pError> {
-        let hash = block.hash();
-        match self.ctx.consensus_manager.submit_block(&block) {
-            Ok(_) => {
-                self.ctx
-                    .hub
-                    .broadcast(&P2pMessage::InvRelayBlock { hash }, Some(self.peer_addr));
-                Ok(Vec::new())
+        let mut queue = VecDeque::from([block]);
+        let mut requests = Vec::new();
+        while let Some(blk) = queue.pop_front() {
+            let hash = blk.hash();
+            match self.ctx.consensus_manager.submit_block(&blk) {
+                Ok(_) => {
+                    self.ctx
+                        .hub
+                        .broadcast(&P2pMessage::InvRelayBlock { hash }, Some(self.peer_addr));
+                    if let Ok(mut orphans) = self.ctx.orphans.write() {
+                        for child in orphans.take_children(&hash) {
+                            queue.push_back(child);
+                        }
+                    }
+                }
+                Err(jio_consensus::errors::ConsensusError::MissingParent(parent)) => {
+                    if let Ok(mut orphans) = self.ctx.orphans.write() {
+                        orphans.insert(blk);
+                    }
+                    requests.push(P2pMessage::RequestBlock { hash: parent });
+                }
+                Err(jio_consensus::errors::ConsensusError::DuplicateBlock(_)) => {}
+                Err(_) => {}
             }
-            Err(jio_consensus::errors::ConsensusError::DuplicateBlock(_)) => Ok(Vec::new()),
-            Err(_) => Ok(Vec::new()),
         }
+        Ok(requests)
     }
 }
 

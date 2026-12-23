@@ -25,7 +25,7 @@ pub struct VirtualState {
     pub bits: u32,
     /// Virtual past median time (ms).
     pub past_median_time: u64,
-    /// GHOSTDAG/DAGKNIGHT data for the virtual block.
+    /// GHOSTDAG data for the virtual block.
     pub ghostdag_data: GhostdagData,
     /// Current QuHash UTXO set commitment.
     pub utxo_commitment: Hash,

@@ -30,7 +30,7 @@ pub fn validate_utxos(_block: &Block) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Resolves all transactions in `mergeset_blocks` (ordered topologically by GHOSTDAG/DAGKNIGHT)
+/// Resolves all transactions in `mergeset_blocks` (ordered topologically by GHOSTDAG)
 /// against `base_view`, accepting valid non-conflicting transactions and skipping double-spends.
 pub fn resolve_mergeset_utxos<V: UtxoView + ?Sized>(
     base_view: &V,

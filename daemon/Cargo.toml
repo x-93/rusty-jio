@@ -19,12 +19,16 @@ jio-consensusmanager.workspace = true
 jio-core.workspace = true
 jio-database.workspace = true
 jio-hashes.workspace = true
+jio-index-processor.workspace = true
 jio-mining.workspace = true
 jio-notify.workspace = true
+jio-p2p.workspace = true
 jio-perf-monitor.workspace = true
 jio-pow.workspace = true
+jio-protocol-flows.workspace = true
 jio-rpc-core.workspace = true
 jio-rpc-service.workspace = true
+jio-tower.workspace = true
 jio-utxoindex.workspace = true
 thiserror.workspace = true
 

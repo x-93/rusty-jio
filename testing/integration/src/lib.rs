@@ -26,7 +26,7 @@ mod tests {
         let miner_addr =
             Address::from_pq_pubkey(Prefix::Testnet, 0x02, b"integration-miner").encode();
         let mined_hash = node
-            .mine_one_block(&miner_addr, 50_000)
+            .mine_one_block(&miner_addr, 5_000_000)
             .unwrap()
             .expect("mined");
         assert!(rx.try_recv().is_ok());

@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 jio-addresses.workspace = true
 jio-bip32.workspace = true
+jio-consensus-core.workspace = true
+jio-hashes.workspace = true
 jio-rpc-core.workspace = true
 jio-wallet-core.workspace = true
 jio-wrpc-client.workspace = true

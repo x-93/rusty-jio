@@ -1,4 +1,4 @@
-//! Deterministic GHOSTDAG / DAGKNIGHT block ordering by accumulated blue work and hash tie-break.
+//! Deterministic GHOSTDAG block ordering by accumulated blue work and hash tie-break.
 
 use std::cmp::Ordering;
 

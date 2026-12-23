@@ -11,6 +11,8 @@ description = "Client-side consensus models and transaction signing wrappers for
 [dependencies]
 jio-consensus-core.workspace = true
 jio-hashes.workspace = true
+serde.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

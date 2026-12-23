@@ -3,6 +3,7 @@
 pub mod access;
 pub mod cache;
 pub mod db;
+pub mod disk;
 pub mod errors;
 pub mod item;
 pub mod key;
@@ -12,4 +13,5 @@ pub mod utils;
 pub mod writer;
 
 pub use db::{KeyValueStore, MemoryStore};
+pub use disk::DiskStore;
 pub use errors::DbError;

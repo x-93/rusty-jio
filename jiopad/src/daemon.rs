@@ -1,22 +1,463 @@
+use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
-use jio_daemon::{DaemonError, JiopadNode, NodeConfig};
-use jio_database::MemoryStore;
+use jio_addresses::{Address, Prefix};
+use jio_consensus_core::constants::SOMPI_PER_JIO;
+use jio_consensus_notify::notification::Notification;
+use jio_core::core::{Core, CoreConfig, CoreError};
+use jio_core::service::Service;
+use jio_core::signals::ShutdownSignal;
+use jio_core::time::unix_now;
+use jio_daemon::{JiopadNode, NodeConfig};
+use jio_database::KeyValueStore;
+use jio_grpc_server::GrpcServer;
+use jio_index_core::UtxoIndexApi;
+use jio_notify::scope::Scope;
 use jio_rpc_core::RpcApi;
+use jio_rpc_core::model::GetBlockRequest;
 use jio_wrpc_server::{WrpcEncoding, WrpcServer};
 
 use crate::args::Args;
 
-pub fn build_node(args: &Args) -> Result<JiopadNode<MemoryStore>, DaemonError> {
-    let config = NodeConfig {
+/// Formats a `kaspad`-style `[INFO]` log line with millisecond UTC-epoch timestamp.
+pub fn log_info(msg: &str) {
+    let ms = unix_now();
+    let secs = ms / 1_000;
+    let millis = ms % 1_000;
+    println!("{secs}.{millis:03} [INFO] {msg}");
+}
+
+struct P2pService<S: KeyValueStore + 'static> {
+    listen_addr: SocketAddr,
+    connect_peers: Vec<SocketAddr>,
+    node: Arc<JiopadNode<S>>,
+    shutdown: ShutdownSignal,
+}
+
+impl<S: KeyValueStore + 'static> Service for P2pService<S> {
+    fn name(&self) -> &'static str {
+        "p2p-adaptor"
+    }
+
+    fn start(&mut self) -> Result<(), CoreError> {
+        let listener =
+            TcpListener::bind(self.listen_addr).map_err(|e| CoreError::ServiceFailed {
+                service: self.name().to_string(),
+                reason: e.to_string(),
+            })?;
+        let _ = listener.set_nonblocking(true);
+        log_info(&format!(
+            "P2P listening on {} (protocol v5/v6)",
+            self.listen_addr
+        ));
+
+        let node = Arc::clone(&self.node);
+        let shutdown = self.shutdown.clone();
+        thread::spawn(move || {
+            while !shutdown.is_triggered() {
+                match listener.accept() {
+                    Ok((mut stream, peer_addr)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let peer_node = Arc::clone(&node);
+                        thread::spawn(move || {
+                            let _ = peer_node.serve_p2p_peer(&mut stream, peer_addr);
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        for &peer in &self.connect_peers {
+            let dial_node = Arc::clone(&self.node);
+            log_info(&format!("Dialing outbound peer {peer}"));
+            thread::spawn(move || {
+                let _ = dial_node.connect_p2p_peer(peer);
+            });
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+struct WrpcService<S: KeyValueStore + 'static> {
+    listen_addr: SocketAddr,
+    server: Arc<WrpcServer>,
+    node: Arc<JiopadNode<S>>,
+    shutdown: ShutdownSignal,
+}
+
+impl<S: KeyValueStore + 'static> Service for WrpcService<S> {
+    fn name(&self) -> &'static str {
+        "wrpc-server"
+    }
+
+    fn start(&mut self) -> Result<(), CoreError> {
+        let listener =
+            TcpListener::bind(self.listen_addr).map_err(|e| CoreError::ServiceFailed {
+                service: self.name().to_string(),
+                reason: e.to_string(),
+            })?;
+        let _ = listener.set_nonblocking(true);
+        log_info(&format!("wRPC (JSON) listening on {}", self.listen_addr));
+
+        let srv = Arc::clone(&self.server);
+        let node = Arc::clone(&self.node);
+        let shutdown = self.shutdown.clone();
+        thread::spawn(move || {
+            while !shutdown.is_triggered() {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let s = Arc::clone(&srv);
+                        let n = Arc::clone(&node);
+                        thread::spawn(move || {
+                            let _ = s.serve_one(&mut stream);
+                            n.rpc_counters.record_request(0);
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+struct GrpcService<S: KeyValueStore + 'static> {
+    listen_addr: SocketAddr,
+    server: Arc<GrpcServer>,
+    node: Arc<JiopadNode<S>>,
+    shutdown: ShutdownSignal,
+}
+
+impl<S: KeyValueStore + 'static> Service for GrpcService<S> {
+    fn name(&self) -> &'static str {
+        "grpc-server"
+    }
+
+    fn start(&mut self) -> Result<(), CoreError> {
+        let listener =
+            TcpListener::bind(self.listen_addr).map_err(|e| CoreError::ServiceFailed {
+                service: self.name().to_string(),
+                reason: e.to_string(),
+            })?;
+        let _ = listener.set_nonblocking(true);
+        log_info(&format!("gRPC listening on {}", self.listen_addr));
+
+        let srv = Arc::clone(&self.server);
+        let node = Arc::clone(&self.node);
+        let shutdown = self.shutdown.clone();
+        thread::spawn(move || {
+            while !shutdown.is_triggered() {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let s = Arc::clone(&srv);
+                        let n = Arc::clone(&node);
+                        thread::spawn(move || {
+                            let _ = s.serve_one(&mut stream);
+                            n.rpc_counters.record_request(0);
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+struct PerfMonitorService<S: KeyValueStore + 'static> {
+    node: Arc<JiopadNode<S>>,
+    shutdown: ShutdownSignal,
+}
+
+impl<S: KeyValueStore + 'static> Service for PerfMonitorService<S> {
+    fn name(&self) -> &'static str {
+        "perf-monitor"
+    }
+
+    fn start(&mut self) -> Result<(), CoreError> {
+        let node = Arc::clone(&self.node);
+        let shutdown = self.shutdown.clone();
+        thread::spawn(move || {
+            let mut last_daa = 0u64;
+            while !shutdown.is_triggered() {
+                thread::sleep(Duration::from_secs(10));
+                if shutdown.is_triggered() {
+                    break;
+                }
+                if let Ok(dag) = node.rpc.get_block_dag_info() {
+                    let mempool_len = node.mempool.read().map(|m| m.len() as u64).unwrap_or(0);
+                    let peers = node.connection_manager.peer_count() as u64;
+                    let snap = node
+                        .perf
+                        .snapshot(mempool_len, peers, dag.virtual_daa_score);
+                    let delta = dag.virtual_daa_score.saturating_sub(last_daa);
+                    last_daa = dag.virtual_daa_score;
+                    let bps = delta as f64 / 10.0;
+                    let supply_jio = node
+                        .utxo_index
+                        .as_ref()
+                        .map(|idx| idx.get_circulating_supply() as f64 / SOMPI_PER_JIO as f64)
+                        .unwrap_or(0.0);
+                    log_info(&format!(
+                        "Processed {} blocks in the last 10s ({:.2} bps, daa_score={}, tips={}, bits={:#010x}, supply={:.2} JIO, mempool={}, peers={}, rpc_reqs={})",
+                        delta,
+                        bps,
+                        snap.virtual_daa_score,
+                        dag.tip_hashes.len(),
+                        dag.difficulty_bits,
+                        supply_jio,
+                        snap.mempool_size,
+                        snap.peer_count,
+                        node.rpc_counters.snapshot().requests
+                    ));
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+struct BlockEventLoggerService<S: KeyValueStore + 'static> {
+    node: Arc<JiopadNode<S>>,
+    shutdown: ShutdownSignal,
+}
+
+impl<S: KeyValueStore + 'static> Service for BlockEventLoggerService<S> {
+    fn name(&self) -> &'static str {
+        "block-event-logger"
+    }
+
+    fn start(&mut self) -> Result<(), CoreError> {
+        let node = Arc::clone(&self.node);
+        let shutdown = self.shutdown.clone();
+        let (sub_id, rx) = node.notifier.subscribe(Scope::BlockAdded, 256);
+        thread::spawn(move || {
+            while !shutdown.is_triggered() {
+                match rx.try_recv() {
+                    Ok(Notification::BlockAdded { hash }) => {
+                        let (daa, txs, reward_jio) = match node.rpc.get_block(GetBlockRequest {
+                            hash,
+                            include_transactions: true,
+                        }) {
+                            Ok(resp) => match resp.block {
+                                Some(b) => {
+                                    let reward: u64 = b
+                                        .transactions
+                                        .first()
+                                        .map(|tx| tx.outputs.iter().map(|o| o.value).sum())
+                                        .unwrap_or(0);
+                                    (
+                                        b.header.daa_score,
+                                        b.transactions.len(),
+                                        reward as f64 / SOMPI_PER_JIO as f64,
+                                    )
+                                }
+                                None => (0, 0, 0.0),
+                            },
+                            Err(_) => (0, 0, 0.0),
+                        };
+                        let supply_jio = node
+                            .utxo_index
+                            .as_ref()
+                            .map(|idx| idx.get_circulating_supply() as f64 / SOMPI_PER_JIO as f64)
+                            .unwrap_or(0.0);
+                        log_info(&format!(
+                            "Accepted block {hash} (daa_score={daa}, txs={txs}, coinbase={reward_jio:.2} JIO, supply={supply_jio:.2} JIO)"
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(jio_utils::channel::ChannelError::Empty) => {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(jio_utils::channel::ChannelError::Closed) | Err(_) => break,
+                }
+            }
+            node.notifier.unsubscribe(sub_id);
+        });
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+struct CpuMinerService<S: KeyValueStore + 'static> {
+    node: Arc<JiopadNode<S>>,
+    shutdown: ShutdownSignal,
+}
+
+impl<S: KeyValueStore + 'static> Service for CpuMinerService<S> {
+    fn name(&self) -> &'static str {
+        "cpu-miner"
+    }
+
+    fn start(&mut self) -> Result<(), CoreError> {
+        let miner_node = Arc::clone(&self.node);
+        let shutdown = self.shutdown.clone();
+        let miner_addr = Address::from_pq_pubkey(Prefix::Testnet, 0x02, b"jiopad-miner").encode();
+        log_info(&format!("CPU miner enabled (pay_address={miner_addr})"));
+        thread::spawn(move || {
+            while !shutdown.is_triggered() {
+                match miner_node.mine_one_block(&miner_addr, 250_000) {
+                    Ok(Some(hash)) => {
+                        let daa = miner_node
+                            .rpc
+                            .get_block_dag_info()
+                            .map(|d| d.virtual_daa_score)
+                            .unwrap_or(0);
+                        log_info(&format!(
+                            "Accepted block {hash} via CPU miner (daa_score={daa})"
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(err) => log_info(&format!("CPU miner error: {err}")),
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        });
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+/// Binds gRPC and wRPC services backed by [`JiopadNode::rpc`] into `core`.
+pub fn bind_rpc<S: KeyValueStore + 'static>(
+    core: &mut Core,
+    args: &Args,
+    node: &Arc<JiopadNode<S>>,
+) {
+    let rpc: Arc<dyn RpcApi> = Arc::clone(&node.rpc) as Arc<dyn RpcApi>;
+    let shutdown = core.shutdown_signal();
+    core.bind_service(Box::new(GrpcService {
+        listen_addr: args.grpc_listen,
+        server: Arc::new(GrpcServer::new(Arc::clone(&rpc))),
+        node: Arc::clone(node),
+        shutdown: shutdown.clone(),
+    }));
+    core.bind_service(Box::new(WrpcService {
+        listen_addr: args.rpc_listen,
+        server: Arc::new(WrpcServer::new(rpc, WrpcEncoding::Json)),
+        node: Arc::clone(node),
+        shutdown,
+    }));
+}
+
+fn build_core_for_node<S: KeyValueStore + 'static>(
+    args: &Args,
+    node: Arc<JiopadNode<S>>,
+    storage_mode: &str,
+) -> Result<Core, String> {
+    let core_config = CoreConfig {
+        network_name: node.consensus_manager.params().network_name(),
+        data_dir: args.appdir.clone(),
+    };
+    let mut core = Core::try_new(core_config).map_err(|e| e.to_string())?;
+    let shutdown = core.shutdown_signal();
+
+    log_info(&format!(
+        "jiopad {} initializing on {} (genesis={}, storage={}, utxoindex={}, allocator={})",
+        env!("CARGO_PKG_VERSION"),
+        node.consensus_manager.params().network_name(),
+        node.consensus_manager.params().genesis.hash,
+        storage_mode,
+        args.utxoindex,
+        jio_utils_alloc::allocator_name(),
+    ));
+
+    core.bind_service(Box::new(P2pService {
+        listen_addr: args.p2p_listen,
+        connect_peers: args.connect_peers.clone(),
+        node: Arc::clone(&node),
+        shutdown: shutdown.clone(),
+    }));
+    bind_rpc(&mut core, args, &node);
+    core.bind_service(Box::new(BlockEventLoggerService {
+        node: Arc::clone(&node),
+        shutdown: shutdown.clone(),
+    }));
+    core.bind_service(Box::new(PerfMonitorService {
+        node: Arc::clone(&node),
+        shutdown: shutdown.clone(),
+    }));
+    if args.mine {
+        core.bind_service(Box::new(CpuMinerService { node, shutdown }));
+    }
+
+    Ok(core)
+}
+
+/// Mirrors `kaspad`'s `daemon::create_core`: instantiates consensus (disk-backed by default
+/// or in-memory with `--in-memory`), index processor, P2P adaptor, RPC services, and telemetry.
+pub fn create_core(args: &Args) -> Result<Core, String> {
+    let node_config = NodeConfig {
         network: args.network,
         enable_utxo_index: args.utxoindex,
         ..NodeConfig::default()
     };
-    JiopadNode::new_in_memory(config)
+    if args.in_memory {
+        let node = Arc::new(JiopadNode::new_in_memory(node_config).map_err(|e| e.to_string())?);
+        build_core_for_node(args, node, "in-memory")
+    } else {
+        let db_dir = args.appdir.join(args.network.to_string());
+        let node =
+            Arc::new(JiopadNode::open_disk(node_config, &db_dir).map_err(|e| e.to_string())?);
+        build_core_for_node(args, node, &db_dir.display().to_string())
+    }
 }
 
-pub fn build_wrpc_server(node: &JiopadNode<MemoryStore>, encoding: WrpcEncoding) -> WrpcServer {
-    let rpc: Arc<dyn RpcApi> = Arc::clone(&node.rpc) as Arc<dyn RpcApi>;
-    WrpcServer::new(rpc, encoding)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_core_starts_and_stops_all_services_cleanly() {
+        let args = Args {
+            network: jio_consensus_core::network::NetworkId::new(
+                jio_consensus_core::network::NetworkType::Devnet,
+            ),
+            in_memory: true,
+            rpc_listen: "127.0.0.1:0".parse().unwrap(),
+            p2p_listen: "127.0.0.1:0".parse().unwrap(),
+            grpc_listen: "127.0.0.1:0".parse().unwrap(),
+            mine: false,
+            ..Args::default()
+        };
+        let mut core = create_core(&args).unwrap();
+        core.start().unwrap();
+        core.stop().unwrap();
+    }
 }

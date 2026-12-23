@@ -1,40 +1,33 @@
 //! Interactive & scriptable CLI command dispatcher for `rusty-jio`.
 
-use jio_addresses::Prefix;
-use jio_bip32::Seed;
+pub mod modules;
+
 use jio_rpc_core::RpcApi;
-use jio_wallet_core::WalletAccount;
 
 /// Executes a single CLI command against an optional [`RpcApi`] client.
 pub fn execute_command(line: &str, rpc: Option<&dyn RpcApi>) -> Result<String, String> {
     let parts: Vec<&str> = line.split_whitespace().collect();
-    let Some((&cmd, _rest)) = parts.split_first() else {
+    let Some((&cmd, rest)) = parts.split_first() else {
         return Ok(String::new());
     };
     match cmd {
-        "help" => Ok("Commands: help, version, ping, info, dag, address".to_string()),
+        "help" => Ok(
+            "Commands:\n  \
+             Node:   help, version, ping, info, dag, supply, reward, halving, fee-estimate, mempool, peers, block <HASH>, tx <HASH>\n  \
+             Wallet: address [ACCOUNT] [INDEX], balance <ADDR>, utxos <ADDR>, wallet create <PATH> <PASS> [NET], wallet open <PATH> <PASS>, send <WALLET> <PASS> <TO> <SOMPI> [FEE]\n  \
+             Shell:  exit, quit"
+                .to_string(),
+        ),
         "version" => Ok(format!("jio-cli {}", env!("CARGO_PKG_VERSION"))),
-        "address" => {
-            let seed = Seed::from_entropy(&[0x11u8; 32], "").map_err(|e| e.to_string())?;
-            let acct = WalletAccount::from_master_seed(seed.as_bytes(), 0, 0, Prefix::Testnet);
-            Ok(acct.address().encode())
+        _ => {
+            if let Some(res) = modules::node::handle_node_command(cmd, rest, rpc) {
+                return res;
+            }
+            if let Some(res) = modules::wallet::handle_wallet_command(cmd, rest, rpc) {
+                return res;
+            }
+            Err(format!("unknown command: {cmd}"))
         }
-        "ping" => {
-            let client = rpc.ok_or("no RPC endpoint connected")?;
-            let resp = client.ping().map_err(|e| e.to_string())?;
-            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
-        }
-        "info" => {
-            let client = rpc.ok_or("no RPC endpoint connected")?;
-            let resp = client.get_info().map_err(|e| e.to_string())?;
-            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
-        }
-        "dag" => {
-            let client = rpc.ok_or("no RPC endpoint connected")?;
-            let resp = client.get_block_dag_info().map_err(|e| e.to_string())?;
-            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
-        }
-        other => Err(format!("unknown command: {other}")),
     }
 }
 
@@ -48,5 +41,24 @@ mod tests {
         assert!(help.contains("Commands:"));
         let addr = execute_command("address", None).unwrap();
         assert!(addr.starts_with("jiotest:"));
+    }
+
+    #[test]
+    fn cli_wallet_create_and_open_roundtrip() {
+        let dir = std::env::temp_dir().join("jio_cli_wallet_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wallet_path = dir.join("test.wallet");
+        let p = wallet_path.to_string_lossy();
+
+        let created = execute_command(&format!("wallet create {p} secret123 devnet"), None).unwrap();
+        assert!(created.contains("jiotest:"));
+        assert!(created.contains("Phrase:"));
+
+        let opened = execute_command(&format!("wallet open {p} secret123"), None).unwrap();
+        assert!(opened.contains("Network: devnet"));
+        assert!(opened.contains("jiotest:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -15,3 +15,7 @@ logs/
 coverage/
 lcov.info
 criterion/
+.jiopad/
+*.wallet
+*.wallet *
+node_modules/

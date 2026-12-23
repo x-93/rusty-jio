@@ -1,8 +1,8 @@
-use std::net::TcpListener;
+use std::thread;
+use std::time::Duration;
 
-use jio_wrpc_server::WrpcEncoding;
 use jiopad::args::Args;
-use jiopad::daemon::{build_node, build_wrpc_server};
+use jiopad::daemon::{create_core, log_info};
 
 fn main() {
     let args = match Args::parse_from(std::env::args()) {
@@ -14,7 +14,7 @@ fn main() {
     };
     if args.show_help {
         println!(
-            "jiopad {}\nUsage: jiopad [--devnet|--testnet|--simnet] [--utxoindex|--no-utxoindex] [--rpc-listen ADDR]",
+            "jiopad {}\nUsage: jiopad [--devnet|--testnet|--simnet] [--utxoindex|--no-utxoindex] [--mine] [--rpc-listen ADDR] [--p2p-listen ADDR] [--grpc-listen ADDR] [--connect ADDR]",
             env!("CARGO_PKG_VERSION")
         );
         return;
@@ -23,28 +23,24 @@ fn main() {
         println!("jiopad {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    let node = match build_node(&args) {
-        Ok(n) => n,
+
+    let mut core = match create_core(&args) {
+        Ok(res) => res,
         Err(err) => {
             eprintln!("failed to initialize jiopad: {err}");
             std::process::exit(1);
         }
     };
-    let server = build_wrpc_server(&node, WrpcEncoding::Json);
-    let listener = match TcpListener::bind(args.rpc_listen) {
-        Ok(l) => l,
-        Err(err) => {
-            eprintln!("failed to bind {}: {err}", args.rpc_listen);
-            std::process::exit(1);
-        }
-    };
-    println!(
-        "jiopad listening on {} ({})",
-        args.rpc_listen,
-        node.consensus_manager.params().network_id
-    );
-    for stream in listener.incoming().flatten() {
-        let mut stream = stream;
-        let _ = server.serve_one(&mut stream);
+
+    if let Err(err) = core.start() {
+        eprintln!("failed to start jiopad services: {err}");
+        std::process::exit(1);
     }
+    log_info("jiopad core services started");
+
+    let shutdown = core.shutdown_signal();
+    while !shutdown.is_triggered() {
+        thread::sleep(Duration::from_millis(250));
+    }
+    let _ = core.stop();
 }

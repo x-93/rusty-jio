@@ -1,0 +1,25 @@
+FROM node:15.8.0-alpine AS build
+WORKDIR /app
+
+COPY package.json .
+COPY package-lock.json .
+
+RUN npm install
+
+COPY . .
+
+ARG REACT_APP_API_ADDRESS=__REACT_APP_API_ADDRESS__
+ARG REACT_APP_EXPLORER_ADDRESS=__REACT_APP_EXPLORER_ADDRESS__
+ARG REACT_APP_JIO_LIVE_ADDRESS=__REACT_APP_JIO_LIVE_ADDRESS__
+RUN REACT_APP_API_ADDRESS=${REACT_APP_API_ADDRESS} REACT_APP_EXPLORER_ADDRESS=${REACT_APP_EXPLORER_ADDRESS} REACT_APP_JIO_LIVE_ADDRESS=${REACT_APP_JIO_LIVE_ADDRESS} npm run build
+
+FROM node:15.8.0-alpine
+WORKDIR /app
+
+RUN npm install -g serve
+
+COPY --from=build /app/build /app/
+COPY docker-entrypoint.sh /app/docker-entrypoint.sh
+RUN chmod +x /app/docker-entrypoint.sh
+
+ENTRYPOINT ["/app/docker-entrypoint.sh"]

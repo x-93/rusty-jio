@@ -1,16 +1,9 @@
 //! Core UTXO index entry models and query trait.
 
-use jio_consensus_core::tx::script_public_key::ScriptPublicKey;
-use jio_consensus_core::tx::{TransactionOutpoint, UtxoEntry};
+pub mod indexed_utxos;
 
-/// Outpoint paired with its unspent [`UtxoEntry`] for address/script queries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndexedUtxoEntry {
-    /// Outpoint identifier.
-    pub outpoint: TransactionOutpoint,
-    /// Unspent entry details.
-    pub entry: UtxoEntry,
-}
+pub use indexed_utxos::{IndexedTxHistoryEntry, IndexedUtxoEntry};
+use jio_consensus_core::tx::script_public_key::ScriptPublicKey;
 
 /// Read-only query API implemented by UTXO indexers.
 pub trait UtxoIndexApi {
@@ -26,4 +19,14 @@ pub trait UtxoIndexApi {
 
     /// Returns total circulating sompi supply tracked by the index.
     fn get_circulating_supply(&self) -> u64;
+
+    /// Returns `(total_count, page_entries)` of indexed transactions touching `script_public_key`.
+    fn get_tx_history_by_script(
+        &self,
+        _script_public_key: &ScriptPublicKey,
+        _limit: usize,
+        _offset: usize,
+    ) -> (u64, Vec<IndexedTxHistoryEntry>) {
+        (0, Vec::new())
+    }
 }

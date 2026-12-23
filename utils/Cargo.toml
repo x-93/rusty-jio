@@ -8,5 +8,11 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Shared utilities for rusty-jio"
 
+[dependencies]
+faster-hex.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
 [lints]
-workspace = true

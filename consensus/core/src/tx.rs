@@ -2,6 +2,11 @@
 
 pub mod script_public_key;
 
+pub use script_public_key::ScriptPublicKey;
+
+/// Script byte buffer type.
+pub type ScriptVec = Vec<u8>;
+
 use std::fmt;
 
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -13,7 +18,6 @@ use crate::constants::{TX_VERSION, UNACCEPTED_DAA_SCORE};
 use crate::errors::tx::TxError;
 use crate::hashing;
 use crate::subnets::SubnetworkId;
-use crate::tx::script_public_key::ScriptPublicKey;
 
 /// Unique non-malleable transaction identifier.
 pub type TransactionId = Hash;

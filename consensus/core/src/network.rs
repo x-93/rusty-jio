@@ -96,8 +96,8 @@ pub struct NetworkId {
 impl NetworkId {
     /// Mainnet identifier (`jio-mainnet`).
     pub const MAINNET: Self = Self::new(NetworkType::Mainnet);
-    /// Default testnet identifier (`jio-testnet-1`).
-    pub const TESTNET: Self = Self::with_suffix(NetworkType::Testnet, 1);
+    /// Default testnet identifier (`jio-testnet-10`).
+    pub const TESTNET: Self = Self::with_suffix(NetworkType::Testnet, 10);
     /// Default devnet identifier (`jio-devnet`).
     pub const DEVNET: Self = Self::new(NetworkType::Devnet);
     /// Default simnet identifier (`jio-simnet`).
@@ -127,6 +127,27 @@ impl NetworkId {
     /// Returns default RPC port.
     pub const fn default_rpc_port(self) -> u16 {
         self.network_type.default_rpc_port()
+    }
+
+    /// Returns `true` if this network is mainnet.
+    pub const fn is_mainnet(self) -> bool {
+        matches!(self.network_type, NetworkType::Mainnet)
+    }
+
+    /// Returns the prefixed network name string (e.g. `jio-mainnet`, `jio-devnet`).
+    pub fn to_prefixed(self) -> String {
+        self.to_string()
+    }
+}
+
+impl From<NetworkId> for jio_addresses::Prefix {
+    fn from(value: NetworkId) -> Self {
+        match value.network_type {
+            NetworkType::Mainnet => jio_addresses::Prefix::Mainnet,
+            NetworkType::Testnet | NetworkType::Devnet | NetworkType::Simnet => {
+                jio_addresses::Prefix::Testnet
+            }
+        }
     }
 }
 
@@ -185,8 +206,11 @@ mod tests {
 
     #[test]
     fn network_id_parse_and_ports() {
-        assert_eq!(NetworkId::TESTNET.to_string(), "jio-testnet-1");
-        assert_eq!(NetworkId::from_str("jio-testnet-1"), Ok(NetworkId::TESTNET));
+        assert_eq!(NetworkId::TESTNET.to_string(), "jio-testnet-10");
+        assert_eq!(
+            NetworkId::from_str("jio-testnet-10"),
+            Ok(NetworkId::TESTNET)
+        );
         assert_eq!(NetworkId::from_str("mainnet"), Ok(NetworkId::MAINNET));
         assert_eq!(NetworkType::Mainnet.address_prefix_str(), "jio");
         assert!(NetworkId::from_str("unknown").is_err());

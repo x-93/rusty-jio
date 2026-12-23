@@ -17,4 +17,5 @@ jio-consensus-notify.workspace = true
 jio-database.workspace = true
 jio-hashes.workspace = true
 jio-index-processor.workspace = true
+jio-mining.workspace = true
 jio-notify.workspace = true
