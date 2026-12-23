@@ -19,7 +19,6 @@ members = [
     "consensus/notify",
     "consensus/pow",
     "consensus/wasm",
-    "apps/jio-wallet-web",
     "cli",
     "components/addressmanager",
     "components/connectionmanager",

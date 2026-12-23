@@ -1511,24 +1511,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jio-wallet-web"
-version = "0.1.0"
-dependencies = [
- "faster-hex",
- "jio-addresses",
- "jio-bip32",
- "jio-consensus-core",
- "jio-rpc-core",
- "jio-txscript",
- "jio-wallet-core",
- "jio-wrpc-client",
- "jio-wrpc-server",
- "serde",
- "serde_json",
- "zeroize",
-]
-
-[[package]]
 name = "jio-wrpc-client"
 version = "0.1.0"
 dependencies = [
