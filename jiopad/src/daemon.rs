@@ -531,3 +531,4 @@ mod tests {
         core.stop().unwrap();
     }
 }
+
