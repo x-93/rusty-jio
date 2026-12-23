@@ -16,7 +16,7 @@ RUN mkdir -p /data
 VOLUME ["/data"]
 
 # 17110: wRPC, 17111: P2P, 17112: gRPC
-EXPOSE 17110 17111 17112
+EXPOSE 16211 17110 17111 17112
 
 ENTRYPOINT ["jiopad"]
-CMD ["--devnet", "--utxoindex", "--appdir", "/data", "--rpc-listen", "0.0.0.0:17110", "--p2p-listen", "0.0.0.0:17111", "--grpc-listen", "0.0.0.0:17112"]
+CMD ["--devnet", "--utxoindex", "--appdir", "/data", "--rpc-listen", "0.0.0.0:17110", "--p2p-listen", "0.0.0.0:17111", "--grpc-listen", "0.0.0.0:17112", "--health-listen", "0.0.0.0:16211"]

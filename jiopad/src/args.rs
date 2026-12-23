@@ -12,6 +12,7 @@ pub struct Args {
     pub rpc_listen: SocketAddr,
     pub p2p_listen: SocketAddr,
     pub grpc_listen: SocketAddr,
+    pub health_listen: Option<SocketAddr>,
     pub connect_peers: Vec<SocketAddr>,
     pub mine: bool,
     pub show_help: bool,
@@ -28,6 +29,7 @@ impl Default for Args {
             rpc_listen: "127.0.0.1:17110".parse().unwrap(),
             p2p_listen: "127.0.0.1:17111".parse().unwrap(),
             grpc_listen: "127.0.0.1:17112".parse().unwrap(),
+            health_listen: None,
             connect_peers: Vec::new(),
             mine: false,
             show_help: false,
@@ -79,6 +81,14 @@ impl Args {
                         .as_ref()
                         .parse()
                         .map_err(|e| format!("invalid --grpc-listen address: {e}"))?;
+                }
+                "--health-listen" => {
+                    let val = it.next().ok_or("missing value for --health-listen")?;
+                    args.health_listen = Some(
+                        val.as_ref()
+                            .parse()
+                            .map_err(|e| format!("invalid --health-listen address: {e}"))?,
+                    );
                 }
                 "--connect" | "--addpeer" => {
                     let val = it.next().ok_or("missing value for --connect")?;

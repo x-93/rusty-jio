@@ -68,6 +68,7 @@ Available flags:
 | `--devnet` / `--testnet` / `--simnet` | Select target network (defaults to mainnet) |
 | `--utxoindex` / `--no-utxoindex` | Enable or disable the script-indexed UTXO store |
 | `--rpc-listen <ADDR>` | Bind address for the wRPC server (default `127.0.0.1:17110`) |
+| `--health-listen <ADDR>` | Optional HTTP liveness endpoint for deployment health checks |
 | `-h`, `--help` | Print CLI usage |
 | `-V`, `--version` | Print version |
 
