@@ -102,6 +102,8 @@ pub trait HeaderStoreReader {
     fn get_daa_score(&self, hash: Hash) -> Result<u64, DbError>;
     /// Returns the stored [`CompactHeaderData`] for `hash`.
     fn get_compact_header_data(&self, hash: Hash) -> Result<CompactHeaderData, DbError>;
+    /// Returns the stored compact difficulty `bits` for `hash`.
+    fn get_bits(&self, hash: Hash) -> Result<u32, DbError>;
 }
 
 impl<S: KeyValueStore> HeaderStoreReader for DbHeadersStore<S> {
@@ -111,5 +113,9 @@ impl<S: KeyValueStore> HeaderStoreReader for DbHeadersStore<S> {
 
     fn get_compact_header_data(&self, hash: Hash) -> Result<CompactHeaderData, DbError> {
         self.get_compact(hash)?.ok_or(DbError::KeyNotFound)
+    }
+
+    fn get_bits(&self, hash: Hash) -> Result<u32, DbError> {
+        Ok(self.get_compact(hash)?.ok_or(DbError::KeyNotFound)?.bits)
     }
 }

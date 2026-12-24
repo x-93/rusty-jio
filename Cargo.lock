@@ -1047,6 +1047,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "borsh",
+ "criterion",
  "itertools 0.11.0",
  "jio-consensus-core",
  "jio-consensus-notify",
@@ -1060,6 +1061,7 @@ dependencies = [
  "jio-txscript",
  "jio-utils",
  "k256",
+ "serde",
 ]
 
 [[package]]
@@ -1269,6 +1271,7 @@ dependencies = [
 name = "jio-mining"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "jio-consensus-core",
  "jio-hashes",
  "jio-merkle",

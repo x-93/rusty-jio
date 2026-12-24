@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use jio_consensus_core::blockhash::BlockHashes;
 use jio_database::access::CachedDbAccess;
 use jio_database::cache::CachePolicy;
 use jio_database::db::KeyValueStore;
@@ -73,5 +74,29 @@ impl<S: KeyValueStore> DbRelationsStore<S> {
     /// Returns `true` if `hash` is recorded in the relations store.
     pub fn has(&self, hash: Hash) -> Result<bool, DbError> {
         self.parents.has(hash.as_ref())
+    }
+}
+
+/// Read-only DAG relations accessor trait.
+pub trait RelationsStoreReader {
+    /// Returns direct parent hashes for `hash`.
+    fn get_parents(&self, hash: Hash) -> Result<BlockHashes, DbError>;
+}
+
+impl<S: KeyValueStore> RelationsStoreReader for DbRelationsStore<S> {
+    fn get_parents(&self, hash: Hash) -> Result<BlockHashes, DbError> {
+        Ok(Arc::new(DbRelationsStore::get_parents(self, hash)?))
+    }
+}
+
+impl<S: KeyValueStore> RelationsStoreReader for &DbRelationsStore<S> {
+    fn get_parents(&self, hash: Hash) -> Result<BlockHashes, DbError> {
+        Ok(Arc::new(DbRelationsStore::get_parents(self, hash)?))
+    }
+}
+
+impl<S: KeyValueStore> RelationsStoreReader for Arc<DbRelationsStore<S>> {
+    fn get_parents(&self, hash: Hash) -> Result<BlockHashes, DbError> {
+        Ok(Arc::new(DbRelationsStore::get_parents(self, hash)?))
     }
 }

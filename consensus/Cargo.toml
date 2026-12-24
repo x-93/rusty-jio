@@ -23,9 +23,15 @@ jio-pow.workspace = true
 jio-quhash.workspace = true
 jio-txscript.workspace = true
 jio-utils.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 k256.workspace = true
+
+[[bench]]
+name = "hash_benchmarks"
+harness = false
 
 [lints]
 workspace = true

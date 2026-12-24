@@ -26,8 +26,8 @@ pub fn build_block_verbose_data<S: KeyValueStore>(
     Some(build_verbose_data(
         gd.selected_parent,
         children_hashes,
-        gd.mergeset_blues,
-        gd.mergeset_reds,
+        gd.mergeset_blues.to_vec(),
+        gd.mergeset_reds.to_vec(),
         is_chain_block,
     ))
 }

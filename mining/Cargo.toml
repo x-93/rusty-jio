@@ -14,5 +14,12 @@ jio-hashes.workspace = true
 jio-merkle.workspace = true
 jio-mining-errors.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "bench"
+harness = false
+
 [lints]
 workspace = true

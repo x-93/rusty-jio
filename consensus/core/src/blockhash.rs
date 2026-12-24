@@ -3,6 +3,9 @@
 pub use jio_hashes::Hash as BlockHash;
 use jio_hashes::ZERO_HASH;
 
+/// Shared immutable vector of block hashes.
+pub type BlockHashes = std::sync::Arc<Vec<BlockHash>>;
+
 /// Sentinel origin hash (`ZERO_HASH`) representing the virtual/pre-genesis root.
 pub const ORIGIN: BlockHash = ZERO_HASH;
 

@@ -6,7 +6,7 @@ use jio_consensus_core::BlueWorkType;
 use jio_consensus_core::constants::BLOCK_VERSION;
 use jio_consensus_core::header::Header;
 use jio_hashes::Hash;
-use jio_pow::{EpochScratchpad, PowState};
+use jio_pow::{EpochScratchpad, State};
 
 fn bench_pow(c: &mut Criterion) {
     let epoch_seed = Hash::from_u64_word(42);
@@ -25,7 +25,7 @@ fn bench_pow(c: &mut Criterion) {
         1,
         Hash::ZERO,
     );
-    let state = PowState::with_epoch(&header, Arc::clone(&scratchpad)).expect("pow state");
+    let state = State::with_epoch(&header, Arc::clone(&scratchpad)).expect("pow state");
 
     c.bench_function("pow/epoch_scratchpad_4mib_gen", |b| {
         b.iter(|| EpochScratchpad::new(black_box(epoch_seed)))

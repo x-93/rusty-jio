@@ -14,7 +14,6 @@ use crate::model::stores::ghostdag::GhostdagData;
 use crate::pipeline::header_processor::post_pow_validation::validate_header_pow;
 use crate::pipeline::header_processor::pre_ghostdag_validation::validate_header_pre_ghostdag;
 use crate::pipeline::header_processor::pre_pow_validation::validate_header_pre_pow;
-use crate::processes::difficulty::calc_work;
 use crate::processes::ghostdag::protocol::GhostdagManager;
 use crate::processes::reachability::tree::ReachabilityTree;
 
@@ -40,13 +39,15 @@ impl<'a, S: KeyValueStore> HeaderProcessor<'a, S> {
         validate_header_pow(header, scratchpad)?;
 
         let parents = header.direct_parents();
-        let block_work = calc_work(header.bits);
         let ghostdag_data = GhostdagManager::new(
-            &self.storage.relations,
-            &self.storage.reachability,
-            &self.storage.ghostdag,
+            self.params.genesis.hash,
+            self.params.ghostdag_k,
+            Arc::clone(&self.storage.ghostdag),
+            Arc::clone(&self.storage.relations),
+            Arc::clone(&self.storage.headers),
+            Arc::clone(&self.storage.reachability),
         )
-        .ghostdag(parents, self.params.ghostdag_k, block_work)?;
+        .ghostdag(parents);
 
         if header.blue_score != ghostdag_data.blue_score
             || header.blue_work != ghostdag_data.blue_work

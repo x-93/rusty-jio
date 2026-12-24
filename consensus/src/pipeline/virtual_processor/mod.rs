@@ -7,7 +7,7 @@ pub mod test_block_builder;
 pub mod tests;
 pub mod utxo_validation;
 
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use jio_consensus_core::block::Block;
 use jio_consensus_core::blockstatus::BlockStatus;
@@ -22,7 +22,6 @@ use crate::model::stores::ghostdag::GhostdagData;
 use crate::model::stores::virtual_state::VirtualState;
 use crate::pipeline::virtual_processor::utxo_validation::resolve_mergeset_utxos;
 use crate::processes::coinbase::{calc_block_subsidy, validate_coinbase_transaction};
-use crate::processes::difficulty::calc_work;
 use crate::processes::ghostdag::protocol::GhostdagManager;
 
 /// Resolves UTXO transitions, updates `QuHash`, and advances [`VirtualState`].
@@ -98,15 +97,14 @@ impl<'a, S: KeyValueStore> VirtualProcessor<'a, S> {
             .set(hash, BlockStatus::StatusUTXOValid)?;
 
         let virtual_gd = GhostdagManager::new(
-            &self.storage.relations,
-            &self.storage.reachability,
-            &self.storage.ghostdag,
-        )
-        .ghostdag(
-            &current_tips,
+            self.params.genesis.hash,
             self.params.ghostdag_k,
-            calc_work(block.header.bits),
-        )?;
+            Arc::clone(&self.storage.ghostdag),
+            Arc::clone(&self.storage.relations),
+            Arc::clone(&self.storage.headers),
+            Arc::clone(&self.storage.reachability),
+        )
+        .ghostdag(&current_tips);
 
         let virtual_daa = self
             .storage

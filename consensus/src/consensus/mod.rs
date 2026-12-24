@@ -140,7 +140,7 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
                 quhash.add_utxo(&outpoint, &entry)?;
             }
         } else {
-            let genesis_gd = GhostdagManager::<S>::genesis_data();
+            let genesis_gd = GhostdagData::default();
             let genesis_utxo_commitment = quhash.finalize();
 
             headers.insert(&genesis_block.header)?;
@@ -370,13 +370,19 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
         self.pipeline_monitor.inc_virtual();
 
         let current_tips = self.tips.get()?;
-        let virtual_selected_parent = GhostdagManager::new(
-            &self.relations,
-            &self.reachability,
-            &self.ghostdag,
-        )
-        .find_selected_parent(&current_tips)
-        .unwrap_or(hash);
+        let virtual_selected_parent = if current_tips.is_empty() {
+            hash
+        } else {
+            GhostdagManager::new(
+                self.params.genesis.hash,
+                self.params.ghostdag_k,
+                Arc::clone(&self.ghostdag),
+                Arc::clone(&self.relations),
+                Arc::clone(&self.headers),
+                Arc::clone(&self.reachability),
+            )
+            .find_selected_parent(current_tips.iter().copied())
+        };
         let tip_header = self
             .headers
             .get_header(virtual_selected_parent)?

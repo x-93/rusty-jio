@@ -47,7 +47,7 @@ trait DifficultyManagerExtension {
                 DifficultyBlock {
                     timestamp: data.timestamp,
                     bits: data.bits,
-                    sortable_block: item.0,
+                    sortable_block: item.0.clone(),
                 }
             })
             .collect()
