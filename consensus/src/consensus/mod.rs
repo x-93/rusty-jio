@@ -31,8 +31,6 @@ use jio_core::{CoreError, Service};
 use crate::consensus::cache_policy_builder::CachePolicyBuilder;
 use crate::consensus::services::ConsensusServices;
 use crate::consensus::storage::ConsensusStorage;
-use crate::pipeline::body_processor::body_validation_in_context::validate_body_in_context;
-use crate::pipeline::body_processor::body_validation_in_isolation::validate_body_in_isolation;
 use crate::pipeline::deps_manager::DepsManager;
 use crate::pipeline::header_processor::processor::HeaderProcessor;
 use crate::pipeline::monitor::PipelineMonitor;
