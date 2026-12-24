@@ -16,9 +16,17 @@ pub trait ReachabilityService {
 }
 
 /// Thread-safe read/query service over [`DbReachabilityStore`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct DbReachabilityService<S: KeyValueStore> {
     store: Arc<DbReachabilityStore<S>>,
+}
+
+impl<S: KeyValueStore> Clone for DbReachabilityService<S> {
+    fn clone(&self) -> Self {
+        Self {
+            store: Arc::clone(&self.store),
+        }
+    }
 }
 
 impl<S: KeyValueStore> DbReachabilityService<S> {

@@ -7,6 +7,7 @@ use std::sync::{Arc, RwLock};
 
 use jio_consensus::consensus::ConsensusEngine;
 use jio_consensus::errors::ConsensusError;
+use jio_consensus_core::api::DynConsensus;
 use jio_consensus_core::block::Block;
 use jio_consensus_core::blockstatus::BlockStatus;
 use jio_consensus_core::config::params::Params;
@@ -53,6 +54,14 @@ impl<S: KeyValueStore> ConsensusManager<S> {
 
     pub fn engine(&self) -> &Arc<ConsensusEngine<S>> {
         &self.engine
+    }
+
+    /// Returns a [`DynConsensus`] trait-object handle to the underlying [`ConsensusEngine`].
+    pub fn consensus(&self) -> DynConsensus
+    where
+        S: 'static,
+    {
+        Arc::clone(&self.engine) as DynConsensus
     }
 
     pub fn session(&self) -> ConsensusSession<S> {
