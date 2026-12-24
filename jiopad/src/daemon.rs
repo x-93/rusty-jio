@@ -32,6 +32,7 @@ pub fn log_info(msg: &str) {
     let secs = ms / 1_000;
     let millis = ms % 1_000;
     println!("{secs}.{millis:03} [INFO] {msg}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
 }
 
 struct HttpHealthService {
