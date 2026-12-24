@@ -76,7 +76,7 @@ fn submit_valid_child_of_genesis() {
     );
     let mut header = test_header(vec![genesis], TEST_BITS, 0);
     header.blue_score = 1;
-    header.blue_work = crate::processes::difficulty::calc_work(TEST_BITS);
+    header.blue_work = crate::processes::difficulty::calc_work(engine.params().genesis.bits);
     header.hash_merkle_root = calc_merkle_root(&[hashing::tx::hash(&tx)]);
     let header = mine_header(scratchpad, header);
     let block = Block {
@@ -221,7 +221,7 @@ fn rejects_duplicate_parents_and_tampered_merkle_root() {
     // Header keeps ZERO hash_merkle_root despite carrying a non-empty transaction body.
     let mut bad_merkle_base = test_header(vec![genesis], TEST_BITS, 0);
     bad_merkle_base.blue_score = 1;
-    bad_merkle_base.blue_work = crate::processes::difficulty::calc_work(TEST_BITS);
+    bad_merkle_base.blue_work = crate::processes::difficulty::calc_work(engine.params().genesis.bits);
     let bad_merkle_header = mine_header(scratchpad, bad_merkle_base);
     let bad_merkle_block = Block::new(bad_merkle_header, vec![tx]);
     assert_eq!(
