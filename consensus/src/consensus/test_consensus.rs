@@ -57,19 +57,26 @@ fn submit_valid_child_of_genesis() {
         .expect("epoch scratchpad");
     engine.start().expect("service starts");
 
+    let mut coinbase_payload = Vec::with_capacity(20);
+    coinbase_payload.extend_from_slice(&1_u64.to_le_bytes()); // blue_score = 1
+    coinbase_payload.extend_from_slice(&33_500_000_000_u64.to_le_bytes()); // subsidy
+    coinbase_payload.extend_from_slice(&0_u16.to_le_bytes()); // spk version
+    coinbase_payload.push(0); // spk len
     let tx = Transaction::new(
         TX_VERSION,
         Vec::new(),
         vec![jio_consensus_core::tx::TransactionOutput::new(
-            50_000_000_000,
+            33_500_000_000,
             jio_consensus_core::tx::script_public_key::ScriptPublicKey::new(0, vec![0xaa; 34]),
         )],
         0,
         SubnetworkId::COINBASE,
         0,
-        vec![1, 2, 3],
+        coinbase_payload,
     );
     let mut header = test_header(vec![genesis], TEST_BITS, 0);
+    header.blue_score = 1;
+    header.blue_work = crate::processes::difficulty::calc_work(TEST_BITS);
     header.hash_merkle_root = calc_merkle_root(&[hashing::tx::hash(&tx)]);
     let header = mine_header(scratchpad, header);
     let block = Block {
@@ -212,7 +219,10 @@ fn rejects_duplicate_parents_and_tampered_merkle_root() {
         vec![7, 8, 9],
     );
     // Header keeps ZERO hash_merkle_root despite carrying a non-empty transaction body.
-    let bad_merkle_header = mine_header(scratchpad, test_header(vec![genesis], TEST_BITS, 0));
+    let mut bad_merkle_base = test_header(vec![genesis], TEST_BITS, 0);
+    bad_merkle_base.blue_score = 1;
+    bad_merkle_base.blue_work = crate::processes::difficulty::calc_work(TEST_BITS);
+    let bad_merkle_header = mine_header(scratchpad, bad_merkle_base);
     let bad_merkle_block = Block::new(bad_merkle_header, vec![tx]);
     assert_eq!(
         engine.submit_block(&bad_merkle_block),

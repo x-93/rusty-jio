@@ -36,7 +36,13 @@ impl<'a, S: KeyValueStore> PruningProcessor<'a, S> {
             if hdr.daa_score <= target_daa {
                 return Ok(Some(hash));
             }
-            cursor = hdr.direct_parents().first().copied();
+            cursor = self
+                .storage
+                .ghostdag
+                .get(hash)?
+                .map(|gd| gd.selected_parent)
+                .filter(|&sp| sp != Hash::ZERO)
+                .or_else(|| hdr.direct_parents().first().copied());
         }
         Ok(None)
     }

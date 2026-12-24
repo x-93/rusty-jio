@@ -2,6 +2,7 @@
 
 pub mod caches;
 pub mod data_stack;
+pub mod engine;
 pub mod error;
 pub mod opcodes {
     //! Opcode macros and definitions.
@@ -13,6 +14,7 @@ pub mod script_class;
 pub mod standard;
 pub mod wasm;
 
+pub use engine::ScriptEngine;
 pub use error::TxScriptError;
 pub use result::Result;
 pub use script_builder::ScriptBuilder;

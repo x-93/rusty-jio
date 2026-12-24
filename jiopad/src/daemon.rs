@@ -1,8 +1,12 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
+
+const MAX_CONCURRENT_CONNS: usize = 128;
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 use jio_addresses::{Address, Prefix};
 use jio_consensus_core::constants::SOMPI_PER_JIO;
@@ -119,14 +123,24 @@ impl<S: KeyValueStore + 'static> Service for P2pService<S> {
 
         let node = Arc::clone(&self.node);
         let shutdown = self.shutdown.clone();
+        let active = Arc::new(AtomicUsize::new(0));
         thread::spawn(move || {
             while !shutdown.is_triggered() {
                 match listener.accept() {
                     Ok((mut stream, peer_addr)) => {
+                        if active.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
+                            drop(stream);
+                            continue;
+                        }
                         let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+                        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
                         let peer_node = Arc::clone(&node);
+                        let active_c = Arc::clone(&active);
+                        active_c.fetch_add(1, Ordering::Relaxed);
                         thread::spawn(move || {
                             let _ = peer_node.serve_p2p_peer(&mut stream, peer_addr);
+                            active_c.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -176,16 +190,26 @@ impl<S: KeyValueStore + 'static> Service for WrpcService<S> {
         let srv = Arc::clone(&self.server);
         let node = Arc::clone(&self.node);
         let shutdown = self.shutdown.clone();
+        let active = Arc::new(AtomicUsize::new(0));
         thread::spawn(move || {
             while !shutdown.is_triggered() {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        if active.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
+                            drop(stream);
+                            continue;
+                        }
                         let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+                        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
                         let s = Arc::clone(&srv);
                         let n = Arc::clone(&node);
+                        let active_c = Arc::clone(&active);
+                        active_c.fetch_add(1, Ordering::Relaxed);
                         thread::spawn(move || {
                             let _ = s.serve_one(&mut stream);
                             n.rpc_counters.record_request(0);
+                            active_c.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -227,16 +251,26 @@ impl<S: KeyValueStore + 'static> Service for GrpcService<S> {
         let srv = Arc::clone(&self.server);
         let node = Arc::clone(&self.node);
         let shutdown = self.shutdown.clone();
+        let active = Arc::new(AtomicUsize::new(0));
         thread::spawn(move || {
             while !shutdown.is_triggered() {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        if active.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
+                            drop(stream);
+                            continue;
+                        }
                         let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+                        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
                         let s = Arc::clone(&srv);
                         let n = Arc::clone(&node);
+                        let active_c = Arc::clone(&active);
+                        active_c.fetch_add(1, Ordering::Relaxed);
                         thread::spawn(move || {
                             let _ = s.serve_one(&mut stream);
                             n.rpc_counters.record_request(0);
+                            active_c.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -378,6 +412,7 @@ impl<S: KeyValueStore + 'static> Service for BlockEventLoggerService<S> {
 
 struct CpuMinerService<S: KeyValueStore + 'static> {
     node: Arc<JiopadNode<S>>,
+    prefix: Prefix,
     shutdown: ShutdownSignal,
 }
 
@@ -389,7 +424,7 @@ impl<S: KeyValueStore + 'static> Service for CpuMinerService<S> {
     fn start(&mut self) -> Result<(), CoreError> {
         let miner_node = Arc::clone(&self.node);
         let shutdown = self.shutdown.clone();
-        let miner_addr = Address::from_pq_pubkey(Prefix::Testnet, 0x02, b"jiopad-miner").encode();
+        let miner_addr = Address::from_pq_pubkey(self.prefix, 0x02, b"jiopad-miner").encode();
         log_info(&format!("CPU miner enabled (pay_address={miner_addr})"));
         thread::spawn(move || {
             while !shutdown.is_triggered() {
@@ -484,7 +519,15 @@ fn build_core_for_node<S: KeyValueStore + 'static>(
         shutdown: shutdown.clone(),
     }));
     if args.mine {
-        core.bind_service(Box::new(CpuMinerService { node, shutdown }));
+        let prefix = match args.network.network_type {
+            jio_consensus_core::network::NetworkType::Mainnet => Prefix::Mainnet,
+            _ => Prefix::Testnet,
+        };
+        core.bind_service(Box::new(CpuMinerService {
+            node,
+            prefix,
+            shutdown,
+        }));
     }
 
     Ok(core)

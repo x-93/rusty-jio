@@ -11,5 +11,12 @@ description = "Address encoding, PQ hash commitments, and Bech32 helpers for rus
 [dependencies]
 jio-hashes.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "bench"
+harness = false
+
 [lints]
 workspace = true

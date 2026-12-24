@@ -136,7 +136,10 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
         let mut blocks = Vec::new();
 
         while let Some(hash) = queue.pop_front() {
-            if block_hashes.len() >= 100 || !visited.insert(hash) {
+            if block_hashes.len() >= 100 {
+                break;
+            }
+            if !visited.insert(hash) {
                 continue;
             }
             let Some(mut blk) = self
@@ -202,6 +205,13 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
             .mempool
             .read()
             .map_err(|_| RpcError::Internal("mempool lock poisoned".into()))?;
+        let block_work = self.consensus_manager.engine().calc_block_work(vs.bits);
+        let (next_blue_work, overflow) = vs.ghostdag_data.blue_work.overflowing_add(block_work);
+        let blue_work = if overflow {
+            jio_consensus_core::BlueWorkType::MAX
+        } else {
+            next_blue_work
+        };
         let block = build_block_template(
             &mempool,
             &BlockTemplateRequest {
@@ -209,7 +219,7 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
                 timestamp_ms: unix_now_ms(),
                 bits: vs.bits,
                 daa_score: vs.daa_score.saturating_add(1),
-                blue_work: vs.ghostdag_data.blue_work,
+                blue_work,
                 blue_score: vs.ghostdag_data.blue_score.saturating_add(1),
                 pruning_point: params.genesis.hash,
                 utxo_commitment: vs.utxo_commitment,
@@ -315,6 +325,13 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
         &self,
         req: GetBalancesByAddressesRequest,
     ) -> RpcResult<GetBalancesByAddressesResponse> {
+        const MAX_RPC_ADDRESSES: usize = 1_000;
+        if req.addresses.len() > MAX_RPC_ADDRESSES {
+            return Err(RpcError::InvalidRequest(format!(
+                "too many addresses: {} (max {MAX_RPC_ADDRESSES})",
+                req.addresses.len()
+            )));
+        }
         let Some(ref idx) = self.utxo_index else {
             return Err(RpcError::InvalidRequest("utxo index is disabled".into()));
         };
@@ -326,6 +343,13 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
         &self,
         req: GetUtxosByAddressesRequest,
     ) -> RpcResult<GetUtxosByAddressesResponse> {
+        const MAX_RPC_ADDRESSES: usize = 1_000;
+        if req.addresses.len() > MAX_RPC_ADDRESSES {
+            return Err(RpcError::InvalidRequest(format!(
+                "too many addresses: {} (max {MAX_RPC_ADDRESSES})",
+                req.addresses.len()
+            )));
+        }
         let Some(ref idx) = self.utxo_index else {
             return Err(RpcError::InvalidRequest("utxo index is disabled".into()));
         };
@@ -423,15 +447,20 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
         &self,
         req: GetTransactionsByAddressesRequest,
     ) -> RpcResult<GetTransactionsByAddressesResponse> {
+        const MAX_RPC_ADDRESSES: usize = 1_000;
+        const MAX_TX_HISTORY_LIMIT: u32 = 1_000;
+        if req.addresses.len() > MAX_RPC_ADDRESSES {
+            return Err(RpcError::InvalidRequest(format!(
+                "too many addresses: {} (max {MAX_RPC_ADDRESSES})",
+                req.addresses.len()
+            )));
+        }
         let Some(ref idx) = self.utxo_index else {
             return Err(RpcError::InvalidRequest("utxo index is disabled".into()));
         };
-        let (total_count, entries) = converter::index::get_tx_history(
-            idx,
-            req.addresses,
-            req.limit.max(1) as usize,
-            req.offset as usize,
-        )?;
+        let limit = req.limit.clamp(1, MAX_TX_HISTORY_LIMIT) as usize;
+        let (total_count, entries) =
+            converter::index::get_tx_history(idx, req.addresses, limit, req.offset as usize)?;
         Ok(GetTransactionsByAddressesResponse {
             total_count,
             entries,

@@ -105,16 +105,37 @@ mod tests {
 
     #[test]
     fn resolves_double_spend_across_parallel_blocks_deterministically() {
-        let spk = ScriptPublicKey::new(0, vec![0xaa; 34]);
+        use jio_consensus_core::hashing::sighash::{SigHashReusedValues, calc_signature_hash};
+        use jio_consensus_core::hashing::sighash_type::SigHashType;
+        use k256::schnorr::signature::Signer as _;
+
+        let sk = k256::schnorr::SigningKey::from_slice(&[0x22_u8; 32]).expect("secp key");
+        let vk = sk.verifying_key();
+        let mut spk_bytes = Vec::with_capacity(34);
+        spk_bytes.push(0x20);
+        spk_bytes.extend_from_slice(&vk.to_bytes());
+        spk_bytes.push(0xac);
+        let spk = ScriptPublicKey::new(0, spk_bytes);
+
         let seed_op = TransactionOutpoint::new(Hash::from_u64_word(1), 0);
+        let seed_entry = UtxoEntry::new(10 * SOMPI_PER_JIO, spk.clone(), 0, false);
         let mut base = UtxoCollection::new();
-        base.insert(
-            seed_op,
-            UtxoEntry::new(10 * SOMPI_PER_JIO, spk.clone(), 0, false),
-        );
+        base.insert(seed_op, seed_entry.clone());
+
+        let sign_tx = |mut tx: Transaction| -> Transaction {
+            let pop = PopulatedTransaction::try_new(&tx, vec![seed_entry.clone()]).expect("pop");
+            let mut reused = SigHashReusedValues::new();
+            let sh = calc_signature_hash(&pop, 0, SigHashType::All, &mut reused).expect("sh");
+            let sig = sk.sign(sh.as_ref());
+            let mut ss = Vec::with_capacity(65);
+            ss.push(SigHashType::All.to_u8());
+            ss.extend_from_slice(&sig.to_bytes());
+            tx.inputs[0].signature_script = ss;
+            tx
+        };
 
         // Two parallel blocks both attempt to spend `seed_op`.
-        let tx_winner = Transaction::new(
+        let tx_winner = sign_tx(Transaction::new(
             TX_VERSION,
             vec![TransactionInput::new(seed_op, Vec::new(), 0, 1)],
             vec![TransactionOutput::new(9 * SOMPI_PER_JIO, spk.clone())],
@@ -122,8 +143,8 @@ mod tests {
             SubnetworkId::NATIVE,
             0,
             Vec::new(),
-        );
-        let tx_loser = Transaction::new(
+        ));
+        let tx_loser = sign_tx(Transaction::new(
             TX_VERSION,
             vec![TransactionInput::new(seed_op, Vec::new(), 0, 1)],
             vec![TransactionOutput::new(8 * SOMPI_PER_JIO, spk)],
@@ -131,7 +152,7 @@ mod tests {
             SubnetworkId::NATIVE,
             0,
             Vec::new(),
-        );
+        ));
 
         let b1 = Hash::from_u64_word(10);
         let b2 = Hash::from_u64_word(11);

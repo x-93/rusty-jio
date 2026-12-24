@@ -13,5 +13,12 @@ jio-consensus-core.workspace = true
 jio-hashes.workspace = true
 jio-math.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "bench"
+harness = false
+
 [lints]
 workspace = true

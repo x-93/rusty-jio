@@ -406,8 +406,9 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
         Ok(hash)
     }
 
-    /// Submits `block`, queueing it in [`DepsManager`] if a parent is missing and
-    /// draining any ready orphan children once `block` is accepted.
+    /// Submits `block`, queueing it in [`DepsManager`] if a parent is missing (after
+    /// verifying PoW so zero-PoW blocks cannot flood the orphan pool) and draining any
+    /// ready orphan children once `block` is accepted.
     pub fn submit_block_or_queue_orphan(&self, block: &Block) -> Result<Vec<Hash>, ConsensusError> {
         match self.submit_block(block) {
             Ok(accepted_hash) => {
@@ -416,16 +417,24 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
                     self.deps_manager.take_ready_children(accepted_hash),
                 );
                 while let Some(child) = queue.pop_front() {
-                    if let Ok(ch) = self.submit_block(&child) {
-                        accepted.push(ch);
-                        for next in self.deps_manager.take_ready_children(ch) {
-                            queue.push_back(next);
+                    match self.submit_block(&child) {
+                        Ok(ch) => {
+                            accepted.push(ch);
+                            for next in self.deps_manager.take_ready_children(ch) {
+                                queue.push_back(next);
+                            }
                         }
+                        Err(ConsensusError::MissingParent(next_missing)) => {
+                            self.deps_manager.register_orphan(next_missing, child);
+                        }
+                        Err(_) => {}
                     }
                 }
                 Ok(accepted)
             }
             Err(ConsensusError::MissingParent(missing)) => {
+                let scratchpad = self.epoch_scratchpad(self.epoch_seed())?;
+                validate_header_pow(&block.header, scratchpad)?;
                 self.deps_manager.register_orphan(missing, block.clone());
                 self.pipeline_monitor.inc_orphans();
                 Err(ConsensusError::MissingParent(missing))
@@ -529,6 +538,11 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
     /// Returns the block subsidy in sompi at `daa_score`.
     pub fn calc_block_subsidy(&self, daa_score: u64) -> u64 {
         calc_block_subsidy(&self.params, daa_score)
+    }
+
+    /// Returns the PoW work value for compact difficulty `bits`.
+    pub fn calc_block_work(&self, bits: u32) -> jio_consensus_core::BlueWorkType {
+        crate::processes::difficulty::calc_work(bits)
     }
 
     /// Returns the underlying key-value store handle.

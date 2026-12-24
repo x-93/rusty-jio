@@ -14,5 +14,12 @@ borsh.workspace = true
 faster-hex.workspace = true
 serde.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "bench"
+harness = false
+
 [lints]
 workspace = true

@@ -29,8 +29,16 @@ impl OrphanBlockPool {
         }
         if self.blocks.len() >= self.max_orphans
             && let Some(evicted) = self.order.pop_front()
+            && let Some(evicted_block) = self.blocks.remove(&evicted)
         {
-            self.blocks.remove(&evicted);
+            for &parent in evicted_block.header.direct_parents() {
+                if let Some(children) = self.by_parent.get_mut(&parent) {
+                    children.retain(|h| *h != evicted);
+                    if children.is_empty() {
+                        self.by_parent.remove(&parent);
+                    }
+                }
+            }
         }
         for &parent in block.header.direct_parents() {
             self.by_parent.entry(parent).or_default().push(hash);

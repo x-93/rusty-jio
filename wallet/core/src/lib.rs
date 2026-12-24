@@ -5,6 +5,8 @@ pub mod storage;
 use blake3::Hasher;
 use borsh::{BorshDeserialize, BorshSerialize};
 use jio_addresses::{Address, Prefix};
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 use jio_consensus_core::constants::TX_VERSION;
 use jio_consensus_core::hashing::sighash::{SigHashReusedValues, calc_signature_hash};
 use jio_consensus_core::hashing::sighash_type::SigHashType;
@@ -42,26 +44,63 @@ pub struct EncryptedPayload {
     pub mac: [u8; 32],
 }
 
-/// Encrypts `plaintext` with a BLAKE3 keystream + keyed MAC under `password`.
-pub fn encrypt_wallet_secret(password: &str, salt: [u8; 32], plaintext: &[u8]) -> EncryptedPayload {
-    let mut kdf = Hasher::new_derive_key("rusty-jio-wallet-enc-v1");
-    kdf.update(&salt);
-    kdf.update(password.as_bytes());
-    let mut keys = [0u8; 64];
-    kdf.finalize_xof().fill(&mut keys);
-    let enc_key: [u8; 32] = keys[..32].try_into().expect("32 bytes");
-    let mac_key: [u8; 32] = keys[32..].try_into().expect("32 bytes");
+/// Memory-hard key stretching (4 MiB working set) + domain-separated key expansion.
+fn derive_wallet_keys(
+    password: &str,
+    salt: &[u8; 32],
+) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+    const BLOCKS: usize = 65_536; // 65,536 * 64B = 4 MiB
+    let mut mem: Zeroizing<Vec<[u8; 64]>> = Zeroizing::new(vec![[0u8; 64]; BLOCKS]);
 
-    let mut stream = vec![0u8; plaintext.len()];
-    let mut xof = Hasher::new_keyed(&enc_key);
-    xof.update(&salt);
+    let mut init = Hasher::new_derive_key("rusty-jio-wallet-kdf-init-v2");
+    init.update(salt);
+    init.update(password.as_bytes());
+    let mut state = Zeroizing::new([0u8; 64]);
+    init.finalize_xof().fill(&mut *state);
+    mem[0] = *state;
+
+    for i in 1..BLOCKS {
+        let prev = mem[i - 1];
+        let mut h = Hasher::new_derive_key("rusty-jio-wallet-kdf-fill-v2");
+        h.update(&(i as u64).to_le_bytes());
+        h.update(&prev);
+        h.finalize_xof().fill(&mut mem[i]);
+    }
+
+    for round in 0..BLOCKS {
+        let idx = u64::from_le_bytes(state[..8].try_into().expect("8 bytes")) as usize % BLOCKS;
+        let mut h = Hasher::new_derive_key("rusty-jio-wallet-kdf-mix-v2");
+        h.update(&(round as u64).to_le_bytes());
+        h.update(&*state);
+        h.update(&mem[idx]);
+        h.finalize_xof().fill(&mut *state);
+    }
+
+    let mut enc_key = Zeroizing::new([0u8; 32]);
+    let mut mac_key = Zeroizing::new([0u8; 32]);
+    enc_key.copy_from_slice(&state[..32]);
+    mac_key.copy_from_slice(&state[32..]);
+    (enc_key, mac_key)
+}
+
+fn xor_keystream(enc_key: &[u8; 32], salt: &[u8; 32], input: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut stream = Zeroizing::new(vec![0u8; input.len()]);
+    let mut xof = Hasher::new_keyed(enc_key);
+    xof.update(b"rusty-jio-wallet-stream-v2");
+    xof.update(salt);
     xof.finalize_xof().fill(&mut stream);
-
-    let ciphertext: Vec<u8> = plaintext
+    let out: Vec<u8> = input
         .iter()
         .zip(stream.iter())
-        .map(|(p, k)| p ^ k)
+        .map(|(b, k)| b ^ k)
         .collect();
+    Zeroizing::new(out)
+}
+
+/// Encrypts `plaintext` with a memory-hard KDF, BLAKE3 keystream, and keyed MAC under `password`.
+pub fn encrypt_wallet_secret(password: &str, salt: [u8; 32], plaintext: &[u8]) -> EncryptedPayload {
+    let (enc_key, mac_key) = derive_wallet_keys(password, &salt);
+    let ciphertext = xor_keystream(&enc_key, &salt, plaintext).to_vec();
 
     let mut mac_hasher = Hasher::new_keyed(&mac_key);
     mac_hasher.update(&salt);
@@ -75,38 +114,25 @@ pub fn encrypt_wallet_secret(password: &str, salt: [u8; 32], plaintext: &[u8]) -
     }
 }
 
-/// Decrypts an [`EncryptedPayload`], verifying the MAC.
+/// Decrypts an [`EncryptedPayload`], verifying the MAC in constant time.
 pub fn decrypt_wallet_secret(
     password: &str,
     payload: &EncryptedPayload,
 ) -> Result<Vec<u8>, WalletError> {
-    let mut kdf = Hasher::new_derive_key("rusty-jio-wallet-enc-v1");
-    kdf.update(&payload.salt);
-    kdf.update(password.as_bytes());
-    let mut keys = [0u8; 64];
-    kdf.finalize_xof().fill(&mut keys);
-    let enc_key: [u8; 32] = keys[..32].try_into().expect("32 bytes");
-    let mac_key: [u8; 32] = keys[32..].try_into().expect("32 bytes");
+    let (enc_key, mac_key) = derive_wallet_keys(password, &payload.salt);
 
     let mut mac_hasher = Hasher::new_keyed(&mac_key);
     mac_hasher.update(&payload.salt);
     mac_hasher.update(&payload.ciphertext);
     let expected_mac = mac_hasher.finalize();
-    if expected_mac.as_bytes() != &payload.mac {
+    if !bool::from(expected_mac.as_bytes().ct_eq(&payload.mac)) {
         return Err(WalletError::DecryptionFailed);
     }
 
-    let mut stream = vec![0u8; payload.ciphertext.len()];
-    let mut xof = Hasher::new_keyed(&enc_key);
-    xof.update(&payload.salt);
-    xof.finalize_xof().fill(&mut stream);
-
-    Ok(payload
-        .ciphertext
-        .iter()
-        .zip(stream.iter())
-        .map(|(c, k)| c ^ k)
-        .collect())
+    let mut plain = xor_keystream(&enc_key, &payload.salt, &payload.ciphertext);
+    let out = std::mem::take(&mut *plain);
+    plain.zeroize();
+    Ok(out)
 }
 
 /// PQ/hybrid wallet account backed by [`PrivateKey`] and [`PublicKey`].

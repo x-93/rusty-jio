@@ -1,11 +1,13 @@
 //! Fee-prioritized transaction mempool.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use jio_consensus_core::tx::{Transaction, TransactionId};
+use jio_consensus_core::tx::{Transaction, TransactionId, TransactionOutpoint};
 use jio_mining_errors::MempoolError;
 
 use crate::feerate::FeeRate;
+
+const DEFAULT_MAX_MEMPOOL_ENTRIES: usize = 50_000;
 
 /// Entry stored in [`Mempool`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +27,9 @@ pub struct MempoolEntry {
 pub struct Mempool {
     max_block_mass: u64,
     min_fee_per_gram: u64,
+    max_entries: usize,
     entries: HashMap<TransactionId, MempoolEntry>,
+    spent_outpoints: HashMap<TransactionOutpoint, TransactionId>,
 }
 
 impl Mempool {
@@ -34,7 +38,9 @@ impl Mempool {
         Self {
             max_block_mass,
             min_fee_per_gram,
+            max_entries: DEFAULT_MAX_MEMPOOL_ENTRIES,
             entries: HashMap::new(),
+            spent_outpoints: HashMap::new(),
         }
     }
 
@@ -68,6 +74,33 @@ impl Mempool {
         if fee_rate.sompi_per_gram() < self.min_fee_per_gram {
             return Err(MempoolError::InsufficientFeeRate);
         }
+
+        let mut tx_outpoints = HashSet::with_capacity(tx.inputs.len());
+        for input in &tx.inputs {
+            if !tx_outpoints.insert(input.previous_outpoint) {
+                return Err(MempoolError::DoubleSpend(input.previous_outpoint));
+            }
+            if self.spent_outpoints.contains_key(&input.previous_outpoint) {
+                return Err(MempoolError::DoubleSpend(input.previous_outpoint));
+            }
+        }
+
+        if self.max_entries > 0 && self.entries.len() >= self.max_entries {
+            if let Some((&evict_id, evict_entry)) = self
+                .entries
+                .iter()
+                .min_by(|a, b| a.1.fee_rate.cmp(&b.1.fee_rate).then_with(|| a.0.cmp(b.0)))
+                && fee_rate > evict_entry.fee_rate
+            {
+                self.remove_transactions(&[evict_id]);
+            } else {
+                return Err(MempoolError::MempoolFull);
+            }
+        }
+
+        for op in tx_outpoints {
+            self.spent_outpoints.insert(op, id);
+        }
         self.entries.insert(
             id,
             MempoolEntry {
@@ -83,7 +116,11 @@ impl Mempool {
     /// Removes transactions matching `tx_ids` (e.g. after block inclusion).
     pub fn remove_transactions(&mut self, tx_ids: &[TransactionId]) {
         for id in tx_ids {
-            self.entries.remove(id);
+            if let Some(removed) = self.entries.remove(id) {
+                for input in &removed.tx.inputs {
+                    self.spent_outpoints.remove(&input.previous_outpoint);
+                }
+            }
         }
     }
 

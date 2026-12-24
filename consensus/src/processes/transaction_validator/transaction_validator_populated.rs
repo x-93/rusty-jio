@@ -4,7 +4,7 @@ use jio_consensus_core::constants::MAX_SOMPI;
 use jio_consensus_core::hashing::sighash::{SigHashReusedValues, calc_signature_hash};
 use jio_consensus_core::hashing::sighash_type::SigHashType;
 use jio_consensus_core::tx::VerifiableTransaction;
-use jio_txscript::{ScriptClass, SigAlgorithm, verify_pq_signature};
+use jio_txscript::{ScriptClass, ScriptEngine, SigAlgorithm, TxScriptError, verify_pq_signature};
 
 use crate::processes::transaction_validator::errors::TxValidationError;
 
@@ -44,18 +44,7 @@ pub fn validate_populated_transaction(
             return Err(TxValidationError::AmountOutOfRange);
         }
 
-        // Verify PQ/hybrid signature when signature_script encodes `(sighash_byte || sig || pk)`
-        // for recognized direct-key script classes (`PubKeyMLDSA`, `PubKeySLHDSA`).
-        if let ScriptClass::PubKeyMLDSA = ScriptClass::from_script(entry.script_public_key.script())
-            && input.signature_script.len() > 2
-        {
-            let sighash_byte = input.signature_script[0];
-            let hash_type = SigHashType::from_u8(sighash_byte).unwrap_or(SigHashType::All);
-            let sighash = calc_signature_hash(verifiable_tx, idx, hash_type, &mut reused)?;
-            let pk = &entry.script_public_key.script()[1..entry.script_public_key.len() - 1];
-            let sig = &input.signature_script[1..];
-            verify_pq_signature(SigAlgorithm::MlDsa65, pk, sig, &sighash)?;
-        }
+        verify_input_script(verifiable_tx, idx, input, entry, &mut reused)?;
     }
 
     let mut total_out = 0_u64;
@@ -75,6 +64,74 @@ pub fn validate_populated_transaction(
     Ok(total_in - total_out)
 }
 
+fn verify_input_script(
+    verifiable_tx: &impl VerifiableTransaction,
+    idx: usize,
+    input: &jio_consensus_core::tx::TransactionInput,
+    entry: &jio_consensus_core::tx::UtxoEntry,
+    reused: &mut SigHashReusedValues,
+) -> Result<(), TxValidationError> {
+    let spk = entry.script_public_key.script();
+    let script_class = ScriptClass::from_script(spk);
+    let sighash_byte = *input
+        .signature_script
+        .first()
+        .ok_or(TxScriptError::InvalidScript)?;
+    let hash_type = SigHashType::from_u8(sighash_byte).map_err(|_| TxScriptError::InvalidScript)?;
+    let sighash = calc_signature_hash(verifiable_tx, idx, hash_type, reused)?;
+    let rest = &input.signature_script[1..];
+
+    match script_class {
+        ScriptClass::PubKey => {
+            let pk = match spk.len() {
+                34 => &spk[1..33],
+                35 => &spk[2..34],
+                _ => return Err(TxScriptError::InvalidScript.into()),
+            };
+            verify_pq_signature(SigAlgorithm::Secp256k1, pk, rest, &sighash)?;
+        }
+        ScriptClass::PubKeyMLDSA => {
+            let pk = &spk[1..spk.len() - 1];
+            verify_pq_signature(SigAlgorithm::MlDsa65, pk, rest, &sighash)?;
+        }
+        ScriptClass::PubKeySLHDSA => {
+            let pk = &spk[1..spk.len() - 1];
+            verify_pq_signature(SigAlgorithm::SlhDsaShake128s, pk, rest, &sighash)?;
+        }
+        ScriptClass::PubKeyHashPQ | ScriptClass::PubKeyHybrid => {
+            let (&alg_byte, sig_and_pk) = rest.split_first().ok_or(TxScriptError::InvalidScript)?;
+            let alg = SigAlgorithm::try_from(alg_byte)?;
+            let (sig_len, pk_len) = match alg {
+                SigAlgorithm::Secp256k1 => (64, 32),
+                SigAlgorithm::MlDsa65 => (3_309, 1_952),
+                SigAlgorithm::SlhDsaShake128s => (7_856, 32),
+                SigAlgorithm::HybridSecpMlDsa65 => (64 + 3_309, 32 + 1_952),
+            };
+            if sig_and_pk.len() != sig_len + pk_len {
+                return Err(TxScriptError::InvalidSignatureLength {
+                    expected: sig_len + pk_len,
+                    actual: sig_and_pk.len(),
+                }
+                .into());
+            }
+            let (sig, pk) = sig_and_pk.split_at(sig_len);
+            let expected_hash = &spk[1..33];
+            if blake3::hash(pk).as_bytes() != expected_hash {
+                return Err(TxScriptError::SignatureVerificationFailed.into());
+            }
+            verify_pq_signature(alg, pk, sig, &sighash)?;
+        }
+        ScriptClass::ScriptHash => {
+            let mut engine = ScriptEngine::new();
+            engine.execute(rest, spk, &sighash)?;
+        }
+        ScriptClass::NonStandard => {
+            return Err(TxScriptError::InvalidScript.into());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use jio_consensus_core::constants::TX_VERSION;
@@ -90,8 +147,17 @@ mod tests {
 
     #[test]
     fn populated_tx_validates_fee_and_coinbase_maturity() {
-        let spk = ScriptPublicKey::new(0, vec![0xaa; 34]);
-        let tx = Transaction::new(
+        use k256::schnorr::signature::Signer as _;
+
+        let sk = k256::schnorr::SigningKey::from_slice(&[0x11_u8; 32]).expect("secp key");
+        let vk = sk.verifying_key();
+        let mut spk_bytes = Vec::with_capacity(34);
+        spk_bytes.push(0x20);
+        spk_bytes.extend_from_slice(&vk.to_bytes());
+        spk_bytes.push(0xac);
+        let spk = ScriptPublicKey::new(0, spk_bytes);
+
+        let mut tx = Transaction::new(
             TX_VERSION,
             vec![TransactionInput::new(
                 TransactionOutpoint::new(Hash::from_u64_word(1), 0),
@@ -105,6 +171,23 @@ mod tests {
             0,
             Vec::new(),
         );
+
+        let unsigned =
+            PopulatedTransaction::try_new(&tx, vec![UtxoEntry::new(10_000, spk.clone(), 50, true)])
+                .expect("populated");
+        assert_eq!(
+            validate_populated_transaction(&unsigned, 150, 100),
+            Err(TxValidationError::Script(TxScriptError::InvalidScript))
+        );
+
+        let mut reused = SigHashReusedValues::new();
+        let sighash = calc_signature_hash(&unsigned, 0, SigHashType::All, &mut reused)
+            .expect("sighash");
+        let sig = sk.sign(sighash.as_ref());
+        let mut sig_script = Vec::with_capacity(65);
+        sig_script.push(SigHashType::All.to_u8());
+        sig_script.extend_from_slice(&sig.to_bytes());
+        tx.inputs[0].signature_script = sig_script;
 
         let immature =
             PopulatedTransaction::try_new(&tx, vec![UtxoEntry::new(10_000, spk.clone(), 50, true)])

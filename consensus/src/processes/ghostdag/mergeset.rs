@@ -12,6 +12,9 @@ use crate::model::stores::relations::DbRelationsStore;
 use crate::processes::ghostdag::ordering::SortableBlock;
 use crate::processes::reachability::inquirer::ReachabilityInquirer;
 
+/// Maximum number of blocks allowed in a single mergeset to prevent quadratic coloring DoS.
+const MAX_MERGESET_SIZE: usize = 2_048;
+
 /// Collects the ordered mergeset for `parents` relative to `selected_parent`
 /// (`(past(parents) ∪ parents) \ (past(selected_parent) ∪ {selected_parent})`).
 pub fn collect_mergeset<S: KeyValueStore>(
@@ -37,6 +40,16 @@ pub fn collect_mergeset<S: KeyValueStore>(
     }
 
     while let Some(block) = queue.pop_front() {
+        if mergeset.len() >= MAX_MERGESET_SIZE {
+            return Err(ConsensusError::Core(
+                jio_consensus_core::errors::consensus::ConsensusCoreError::Block(
+                    jio_consensus_core::errors::block::BlockError::TooManyParents {
+                        actual: mergeset.len() + 1,
+                        max: MAX_MERGESET_SIZE,
+                    },
+                ),
+            ));
+        }
         let data = ghostdag
             .get(block)?
             .ok_or(ConsensusError::MissingParent(block))?;

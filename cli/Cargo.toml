@@ -11,6 +11,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+getrandom.workspace = true
 jio-addresses.workspace = true
 jio-bip32.workspace = true
 jio-consensus-core.workspace = true

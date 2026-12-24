@@ -4,7 +4,7 @@ use std::fmt;
 
 use jio_consensus_core::errors::coinbase::CoinbaseError;
 use jio_consensus_core::errors::tx::TxError;
-use jio_consensus_core::tx::TransactionId;
+use jio_consensus_core::tx::{TransactionId, TransactionOutpoint};
 
 /// Errors raised by mempool validation and insertion.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +22,10 @@ pub enum MempoolError {
     },
     /// Fee rate is below the minimum relay threshold.
     InsufficientFeeRate,
+    /// Transaction conflicts with an already-queued mempool transaction spending the same outpoint.
+    DoubleSpend(TransactionOutpoint),
+    /// Mempool capacity limit reached.
+    MempoolFull,
     /// Underlying core transaction error.
     Tx(TxError),
 }
@@ -35,6 +39,10 @@ impl fmt::Display for MempoolError {
                 write!(f, "transaction mass {mass} exceeds maximum {max}")
             }
             Self::InsufficientFeeRate => f.write_str("transaction fee rate below relay minimum"),
+            Self::DoubleSpend(op) => {
+                write!(f, "mempool double-spend on outpoint {}:{}", op.transaction_id, op.index)
+            }
+            Self::MempoolFull => f.write_str("mempool capacity limit reached"),
             Self::Tx(err) => write!(f, "transaction error: {err}"),
         }
     }

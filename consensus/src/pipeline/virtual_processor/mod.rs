@@ -21,6 +21,7 @@ use crate::errors::ConsensusError;
 use crate::model::stores::ghostdag::GhostdagData;
 use crate::model::stores::virtual_state::VirtualState;
 use crate::pipeline::virtual_processor::utxo_validation::resolve_mergeset_utxos;
+use crate::processes::coinbase::{calc_block_subsidy, validate_coinbase_transaction};
 use crate::processes::difficulty::calc_work;
 use crate::processes::ghostdag::protocol::GhostdagManager;
 
@@ -52,14 +53,29 @@ impl<'a, S: KeyValueStore> VirtualProcessor<'a, S> {
     ) -> Result<(), ConsensusError> {
         let hash = block.header.hash;
         let parents = block.header.direct_parents();
+        let past_median_time = self
+            .storage
+            .virtual_state
+            .get()?
+            .map(|vs| vs.past_median_time)
+            .unwrap_or(block.header.timestamp);
 
         let resolution = resolve_mergeset_utxos(
             &*self.storage.utxo_set,
             &[(hash, &block.transactions)],
             block.header.daa_score,
-            block.header.timestamp,
+            past_median_time,
             self.params.coinbase_maturity,
         )?;
+
+        if let Some(coinbase_tx) = block.transactions.first() {
+            let max_reward = calc_block_subsidy(self.params, block.header.daa_score)
+                .saturating_add(resolution.total_fees);
+            validate_coinbase_transaction(coinbase_tx, block.header.blue_score, max_reward)
+                .map_err(|e| {
+                    ConsensusError::Core(jio_consensus_core::errors::consensus::ConsensusCoreError::Coinbase(e))
+                })?;
+        }
 
         let new_commitment = {
             let mut qh = self.quhash.write().map_err(|_| DbError::LockPoisoned)?;

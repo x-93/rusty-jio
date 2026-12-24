@@ -9,12 +9,20 @@ rust-version.workspace = true
 description = "Transaction script engine, PQ signature verifiers, and script builder for rusty-jio"
 
 [dependencies]
+blake3.workspace = true
 jio-addresses.workspace = true
 jio-hashes.workspace = true
 jio-txscript-errors.workspace = true
 k256.workspace = true
 ml-dsa.workspace = true
 slh-dsa.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "bench"
+harness = false
 
 [lints]
 workspace = true

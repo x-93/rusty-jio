@@ -20,5 +20,6 @@ jio-hashes.workspace = true
 jio-txscript.workspace = true
 jio-wallet-keys.workspace = true
 serde.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true

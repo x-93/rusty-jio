@@ -28,7 +28,8 @@ where
 {
     use serde::de::Error;
     let buff: &[u8] = Deserialize::deserialize(deserializer)?;
-    T::from_hex(str::from_utf8(buff).unwrap()).map_err(D::Error::custom)
+    let utf8 = str::from_utf8(buff).map_err(D::Error::custom)?;
+    T::from_hex(utf8).map_err(D::Error::custom)
 }
 
 /// Little endian format of full slice content
@@ -40,11 +41,7 @@ impl ToHex for &[u8] {
             return "".to_string();
         }
 
-        let mut hex = vec![0u8; self.len() * 2];
-        faster_hex::hex_encode(self, hex.as_mut_slice())
-            .expect("The output is exactly twice the size of the input");
-        let result = unsafe { str::from_utf8_unchecked(&hex) };
-        result.to_string()
+        faster_hex::hex_string(self)
     }
 }
 

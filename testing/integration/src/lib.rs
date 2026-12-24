@@ -50,17 +50,18 @@ mod tests {
         });
 
         let grpc_client = GrpcClient::new(grpc_addr);
-        let sub_resp = grpc_client
+        let sub_err = grpc_client
             .submit_transaction(SubmitTransactionRequest {
                 transaction: tx,
                 allow_orphan: false,
             })
-            .unwrap();
+            .expect_err("unbacked transaction must be rejected by mempool UTXO validation");
+        assert!(sub_err.to_string().contains("missing UTXO outpoint"));
         let dag_info = grpc_client.get_block_dag_info().unwrap();
         assert_eq!(dag_info.tip_hashes, vec![mined_hash]);
         grpc_thread.join().unwrap();
 
-        // Query mempool over wRPC JSON and verify the submitted transaction is present.
+        // Query mempool over wRPC JSON and verify rejected transaction did not enter mempool.
         let wrpc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let wrpc_addr = wrpc_listener.local_addr().unwrap();
         let wrpc_server = WrpcServer::new(rpc, WrpcEncoding::Json);
@@ -70,11 +71,7 @@ mod tests {
         });
         let wrpc_client = WrpcClient::new(wrpc_addr, WrpcEncoding::Json);
         let mempool_entries = wrpc_client.get_mempool_entries().unwrap();
-        assert_eq!(mempool_entries.entries.len(), 1);
-        assert_eq!(
-            mempool_entries.entries[0].transaction_id,
-            sub_resp.transaction_id
-        );
+        assert!(mempool_entries.entries.is_empty());
         wrpc_thread.join().unwrap();
     }
 

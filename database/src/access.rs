@@ -79,9 +79,12 @@ impl<S: KeyValueStore> CachedDbAccess<S> {
                 return Ok(Some(hit));
             }
         }
+        let mut guard = self.cache.write().map_err(|_| DbError::LockPoisoned)?;
+        if let Some(hit) = guard.get(&key.to_vec()) {
+            return Ok(Some(hit));
+        }
         let fetched = self.access.read(key)?;
         if let Some(ref val) = fetched {
-            let mut guard = self.cache.write().map_err(|_| DbError::LockPoisoned)?;
             guard.insert(key.to_vec(), val.clone());
         }
         Ok(fetched)

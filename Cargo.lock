@@ -990,6 +990,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 name = "jio-addresses"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "jio-hashes",
 ]
 
@@ -1017,6 +1018,7 @@ dependencies = [
 name = "jio-cli"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "jio-addresses",
  "jio-bip32",
  "jio-consensus-core",
@@ -1043,6 +1045,7 @@ dependencies = [
 name = "jio-consensus"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "borsh",
  "itertools 0.11.0",
  "jio-consensus-core",
@@ -1056,6 +1059,7 @@ dependencies = [
  "jio-quhash",
  "jio-txscript",
  "jio-utils",
+ "k256",
 ]
 
 [[package]]
@@ -1073,6 +1077,7 @@ name = "jio-consensus-core"
 version = "0.1.0"
 dependencies = [
  "borsh",
+ "criterion",
  "jio-addresses",
  "jio-hashes",
  "jio-math",
@@ -1185,6 +1190,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "borsh",
+ "criterion",
  "faster-hex",
  "serde",
 ]
@@ -1309,6 +1315,7 @@ dependencies = [
 name = "jio-pow"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "jio-consensus-core",
  "jio-hashes",
  "jio-math",
@@ -1417,6 +1424,8 @@ version = "0.1.0"
 name = "jio-txscript"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "criterion",
  "jio-addresses",
  "jio-hashes",
  "jio-txscript-errors",
@@ -1467,6 +1476,7 @@ dependencies = [
  "jio-txscript",
  "jio-wallet-keys",
  "serde",
+ "subtle",
  "thiserror 2.0.21",
  "zeroize",
 ]

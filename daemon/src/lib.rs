@@ -194,21 +194,27 @@ impl<S: KeyValueStore> JiopadNode<S> {
         self.hub
             .register_peer(peer)
             .map_err(|e| format!("hub register failed: {e}"))?;
-        let _ = self.connection_manager.register_peer(
+        if let Err(e) = self.connection_manager.register_peer(
             peer_addr,
             is_outbound,
             outcome.peer_version.user_agent,
             outcome.negotiated_version as u32,
-        );
+        ) {
+            self.hub.unregister_peer(peer_addr);
+            return Err(format!("connection manager rejected peer: {e}"));
+        }
 
         let router = V6FlowRouter::new(Arc::clone(&self.flow_context), peer_addr);
         while let Ok(msg) = read_frame(stream) {
-            if let Ok(replies) = router.handle_message(msg) {
-                for reply in replies {
-                    if write_frame(stream, &reply).is_err() {
-                        break;
+            match router.handle_message(msg) {
+                Ok(replies) => {
+                    for reply in replies {
+                        if write_frame(stream, &reply).is_err() {
+                            break;
+                        }
                     }
                 }
+                Err(_) => break,
             }
         }
         self.hub.unregister_peer(peer_addr);

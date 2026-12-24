@@ -72,6 +72,10 @@ impl DiskStore {
             writer
                 .flush()
                 .map_err(|e| DbError::Backend(e.to_string()))?;
+            writer
+                .get_ref()
+                .sync_all()
+                .map_err(|e| DbError::Backend(e.to_string()))?;
         }
         fs::rename(&tmp_path, &snap_path).map_err(|e| DbError::Backend(e.to_string()))?;
 
@@ -98,6 +102,9 @@ fn replay_records<R: Read>(
     reader: &mut R,
     map: &mut BTreeMap<Vec<u8>, Vec<u8>>,
 ) -> Result<(), DbError> {
+    const MAX_RECORD_KEY_BYTES: usize = 1_048_576; // 1 MiB
+    const MAX_RECORD_VAL_BYTES: usize = 67_108_864; // 64 MiB
+
     let mut header = [0u8; 9];
     loop {
         match reader.read_exact(&mut header) {
@@ -108,6 +115,11 @@ fn replay_records<R: Read>(
         let op = header[0];
         let klen = u32::from_le_bytes(header[1..5].try_into().expect("4 bytes")) as usize;
         let vlen = u32::from_le_bytes(header[5..9].try_into().expect("4 bytes")) as usize;
+        if klen > MAX_RECORD_KEY_BYTES || vlen > MAX_RECORD_VAL_BYTES {
+            return Err(DbError::Backend(format!(
+                "corrupted WAL/snapshot record size: key={klen}, val={vlen}"
+            )));
+        }
         let mut key = vec![0u8; klen];
         let mut val = vec![0u8; vlen];
         if reader.read_exact(&mut key).is_err() || reader.read_exact(&mut val).is_err() {

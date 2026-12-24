@@ -48,6 +48,14 @@ impl<'a, S: KeyValueStore> HeaderProcessor<'a, S> {
         )
         .ghostdag(parents, self.params.ghostdag_k, block_work)?;
 
+        if header.blue_score != ghostdag_data.blue_score
+            || header.blue_work != ghostdag_data.blue_work
+        {
+            return Err(
+                jio_consensus_core::errors::consensus::ConsensusCoreError::InvalidHeaderHash.into(),
+            );
+        }
+
         self.storage.headers.insert(header)?;
         self.storage.relations.insert(header.hash, parents)?;
         ReachabilityTree::new(&self.storage.reachability).add_dag_block(

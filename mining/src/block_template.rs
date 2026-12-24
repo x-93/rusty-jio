@@ -51,15 +51,16 @@ pub fn build_block_template(
         return Err(BlockTemplateError::MissingParents);
     }
 
-    let (selected_txs, total_fees) = mempool.select_transactions(req.max_block_mass);
-    let total_reward = req.base_subsidy.saturating_add(total_fees);
-
     let coinbase_meta = CoinbaseData {
         blue_score: req.blue_score,
-        subsidy: total_reward,
+        subsidy: req.base_subsidy,
         miner_data: req.coinbase_data.clone(),
     };
     let payload = encode_coinbase_payload(&coinbase_meta)?;
+    let coinbase_mass_reserve = 256_u64.saturating_add(payload.len() as u64);
+    let tx_mass_budget = req.max_block_mass.saturating_sub(coinbase_mass_reserve);
+    let (selected_txs, total_fees) = mempool.select_transactions(tx_mass_budget);
+    let total_reward = req.base_subsidy.saturating_add(total_fees);
     let coinbase_outputs = if total_reward > 0 {
         vec![TransactionOutput::new(
             total_reward,
@@ -106,14 +107,13 @@ pub fn build_block_template(
 }
 
 fn encode_coinbase_payload(data: &CoinbaseData) -> Result<Vec<u8>, CoinbaseError> {
-    const MAX_LEN: usize = 4_096;
-    let script_len =
-        u8::try_from(data.miner_data.script_public_key.len()).map_err(|_| {
-            CoinbaseError::PayloadTooLarge {
-                actual: data.miner_data.script_public_key.len(),
-                max: MAX_LEN,
-            }
-        })?;
+    const MAX_LEN: usize = 204;
+    let script_len = u8::try_from(data.miner_data.script_public_key.len()).map_err(|_| {
+        CoinbaseError::PayloadTooLarge {
+            actual: data.miner_data.script_public_key.len(),
+            max: MAX_LEN,
+        }
+    })?;
     let total = 19_usize
         .saturating_add(usize::from(script_len))
         .saturating_add(data.miner_data.extra_data.len());

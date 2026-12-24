@@ -18,9 +18,27 @@ impl ScriptBuilder {
         self
     }
 
-    /// Appends a byte slice directly.
+    /// Appends a data push with standard length-prefix opcode framing.
     pub fn add_data(&mut self, data: &[u8]) -> &mut Self {
-        self.script.extend_from_slice(data);
+        let len = data.len();
+        if len == 0 {
+            self.script.push(0x00); // OP_0
+        } else if len <= 75 {
+            self.script.push(len as u8);
+            self.script.extend_from_slice(data);
+        } else if len <= usize::from(u8::MAX) {
+            self.script.push(0x4c); // OP_PUSHDATA1
+            self.script.push(len as u8);
+            self.script.extend_from_slice(data);
+        } else if len <= usize::from(u16::MAX) {
+            self.script.push(0x4d); // OP_PUSHDATA2
+            self.script.extend_from_slice(&(len as u16).to_le_bytes());
+            self.script.extend_from_slice(data);
+        } else {
+            self.script.push(0x4e); // OP_PUSHDATA4
+            self.script.extend_from_slice(&(len as u32).to_le_bytes());
+            self.script.extend_from_slice(data);
+        }
         self
     }
 

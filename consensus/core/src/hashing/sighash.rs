@@ -74,18 +74,6 @@ pub fn calc_signature_hash(
     Ok(hasher.finalize())
 }
 
-/// Legacy single-tx wrapper retained for simple callers; hashes `tx.version`, `tx.payload`,
-/// and `sighash_type`. Prefer [`calc_signature_hash`] for UTXO-populated transaction signing.
-pub fn calc_sighash(tx: &Transaction, sighash_type: SigHashType) -> Hash {
-    let mut hasher = TransactionSigningHash::new();
-    hasher
-        .update(tx.version.to_le_bytes())
-        .update((tx.payload.len() as u64).to_le_bytes())
-        .update(&tx.payload)
-        .update([sighash_type.to_u8()]);
-    hasher.finalize()
-}
-
 fn get_previous_outputs_hash(
     tx: &Transaction,
     hash_type: SigHashType,

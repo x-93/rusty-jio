@@ -58,6 +58,17 @@ impl<S: KeyValueStore> UtxoIndex<S> {
             .map_err(|_| DbError::LockPoisoned)?;
         let mut delta = UtxoIndexUpdateContainer::default();
 
+        let mut new_supply = *supply;
+        for entry in diff.remove.values() {
+            new_supply = new_supply.saturating_sub(entry.amount);
+        }
+        for entry in diff.add.values() {
+            new_supply = new_supply.saturating_add(entry.amount);
+        }
+
+        // Persist atomically before mutating in-memory state.
+        self.stores.apply_batch(diff, new_supply)?;
+
         for (outpoint, entry) in &diff.remove {
             if let Some(bucket) = map.get_mut(&entry.script_public_key) {
                 bucket.remove(outpoint);
@@ -65,8 +76,6 @@ impl<S: KeyValueStore> UtxoIndex<S> {
                     map.remove(&entry.script_public_key);
                 }
             }
-            self.stores.utxos.delete(outpoint)?;
-            *supply = supply.saturating_sub(entry.amount);
             delta.record_tx(
                 entry.script_public_key.clone(),
                 IndexedTxHistoryEntry {
@@ -80,8 +89,6 @@ impl<S: KeyValueStore> UtxoIndex<S> {
             map.entry(entry.script_public_key.clone())
                 .or_default()
                 .insert(*outpoint, entry.clone());
-            self.stores.utxos.put(outpoint, entry)?;
-            *supply = supply.saturating_add(entry.amount);
             delta.record_tx(
                 entry.script_public_key.clone(),
                 IndexedTxHistoryEntry {
@@ -100,7 +107,8 @@ impl<S: KeyValueStore> UtxoIndex<S> {
             }
         }
 
-        self.stores.supply.save(*supply)
+        *supply = new_supply;
+        Ok(())
     }
 }
 

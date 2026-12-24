@@ -63,6 +63,7 @@ impl<K: Eq + Hash + Clone, V: Clone> DbCache<K, V> {
     /// Removes `key` from the cache.
     pub fn remove(&mut self, key: &K) {
         self.map.remove(key);
+        self.order.retain(|k| k != key);
     }
 
     /// Clears all cached entries.
