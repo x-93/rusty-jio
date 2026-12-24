@@ -28,8 +28,8 @@ impl<'a, S: KeyValueStore> HeaderProcessor<'a, S> {
         Self { storage, params }
     }
 
-    /// Validates `header`, computes [`GhostdagData`], and persists header + DAG metadata.
-    pub fn process_header(
+    /// Validates `header` and computes [`GhostdagData`] without mutating storage.
+    pub fn validate_header_stage(
         &self,
         header: &Header,
         scratchpad: Arc<EpochScratchpad>,
@@ -37,6 +37,15 @@ impl<'a, S: KeyValueStore> HeaderProcessor<'a, S> {
         validate_header_pre_ghostdag(header, self.params)?;
         validate_header_pre_pow(header, &self.storage.headers)?;
         validate_header_pow(header, scratchpad)?;
+
+        if header.daa_score > 0
+            && let Some(vs) = self.storage.virtual_state.get()?
+            && header.timestamp < vs.past_median_time
+        {
+            return Err(
+                jio_consensus_core::errors::consensus::ConsensusCoreError::ZeroTimestamp.into(),
+            );
+        }
 
         let parents = header.direct_parents();
         let ghostdag_data = GhostdagManager::new(
@@ -57,6 +66,16 @@ impl<'a, S: KeyValueStore> HeaderProcessor<'a, S> {
             );
         }
 
+        Ok(ghostdag_data)
+    }
+
+    /// Persists a validated `header` and its [`GhostdagData`] to consensus stores.
+    pub fn commit_header(
+        &self,
+        header: &Header,
+        ghostdag_data: &GhostdagData,
+    ) -> Result<(), ConsensusError> {
+        let parents = header.direct_parents();
         self.storage.headers.insert(header)?;
         self.storage.relations.insert(header.hash, parents)?;
         ReachabilityTree::new(&self.storage.reachability).add_dag_block(
@@ -64,11 +83,21 @@ impl<'a, S: KeyValueStore> HeaderProcessor<'a, S> {
             ghostdag_data.selected_parent,
             parents,
         )?;
-        self.storage.ghostdag.insert(header.hash, &ghostdag_data)?;
+        self.storage.ghostdag.insert(header.hash, ghostdag_data)?;
         self.storage
             .statuses
             .set(header.hash, BlockStatus::StatusHeaderOnly)?;
+        Ok(())
+    }
 
+    /// Validates `header`, computes [`GhostdagData`], and persists header + DAG metadata.
+    pub fn process_header(
+        &self,
+        header: &Header,
+        scratchpad: Arc<EpochScratchpad>,
+    ) -> Result<GhostdagData, ConsensusError> {
+        let ghostdag_data = self.validate_header_stage(header, scratchpad)?;
+        self.commit_header(header, &ghostdag_data)?;
         Ok(ghostdag_data)
     }
 }

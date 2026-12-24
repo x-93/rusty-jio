@@ -31,7 +31,8 @@ use jio_core::{CoreError, Service};
 use crate::consensus::cache_policy_builder::CachePolicyBuilder;
 use crate::consensus::services::ConsensusServices;
 use crate::consensus::storage::ConsensusStorage;
-use crate::pipeline::body_processor::processor::BlockBodyProcessor;
+use crate::pipeline::body_processor::body_validation_in_context::validate_body_in_context;
+use crate::pipeline::body_processor::body_validation_in_isolation::validate_body_in_isolation;
 use crate::pipeline::deps_manager::DepsManager;
 use crate::pipeline::header_processor::processor::HeaderProcessor;
 use crate::pipeline::monitor::PipelineMonitor;
@@ -358,11 +359,25 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
         }
 
         let scratchpad = self.epoch_scratchpad(self.epoch_seed())?;
+        let header_processor = HeaderProcessor::new(&self.storage, &self.params);
         let ghostdag_data =
-            HeaderProcessor::new(&self.storage, &self.params).process_header(&block.header, scratchpad)?;
+            header_processor.validate_header_stage(&block.header, scratchpad)?;
+
+        // Validate body before committing header/DAG state so invalid bodies cannot poison stores.
+        crate::pipeline::body_processor::body_validation_in_isolation::validate_body_in_isolation(
+            block,
+        )?;
+        crate::pipeline::body_processor::body_validation_in_context::validate_body_in_context(
+            block,
+            &self.params,
+        )?;
+
+        header_processor.commit_header(&block.header, &ghostdag_data)?;
         self.pipeline_monitor.inc_headers();
 
-        BlockBodyProcessor::new(&self.storage, &self.params).process_body(block)?;
+        self.storage
+            .block_txs
+            .insert(block.header.hash, &block.transactions)?;
         self.pipeline_monitor.inc_bodies();
 
         VirtualProcessor::new(&self.storage, &self.params, &self.quhash)
@@ -554,6 +569,163 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
     /// Returns the underlying key-value store handle.
     pub fn raw_store(&self) -> &Arc<S> {
         &self.store
+    }
+}
+
+fn to_core_error(err: ConsensusError) -> ConsensusCoreError {
+    match err {
+        ConsensusError::Core(core_err) => core_err,
+        _ => ConsensusCoreError::MissingParents,
+    }
+}
+
+impl<S: KeyValueStore + 'static> jio_consensus_core::api::ConsensusApi for ConsensusEngine<S> {
+    fn validate_and_insert_block(&self, block: &Block) -> Result<Hash, ConsensusCoreError> {
+        self.submit_block(block).map_err(to_core_error)
+    }
+
+    fn validate_header(&self, header: &Header) -> Result<(), ConsensusCoreError> {
+        ConsensusEngine::validate_header(self, header).map_err(to_core_error)
+    }
+
+    fn has_block(&self, hash: &Hash) -> Result<bool, ConsensusCoreError> {
+        ConsensusEngine::has_block(self, hash).map_err(to_core_error)
+    }
+
+    fn get_stats(&self) -> Result<jio_consensus_core::api::ConsensusStats, ConsensusCoreError> {
+        let vs = self.get_virtual_state().map_err(to_core_error)?.unwrap_or_default();
+        let tips = self.dag_tips().map_err(to_core_error)?;
+        let snap = self.pipeline_monitor.snapshot();
+        Ok(jio_consensus_core::api::ConsensusStats {
+            block_counts: jio_consensus_core::api::BlockCount::new(
+                snap.virtual_blocks_processed,
+                snap.headers_processed,
+            ),
+            num_tips: tips.len() as u64,
+            virtual_stats: jio_consensus_core::api::VirtualStateStats {
+                num_parents: vs.parents.len() as u32,
+                daa_score: vs.daa_score,
+                bits: vs.bits,
+                past_median_time: vs.past_median_time,
+            },
+        })
+    }
+
+    fn estimate_block_count(&self) -> Result<jio_consensus_core::api::BlockCount, ConsensusCoreError> {
+        let snap = self.pipeline_monitor.snapshot();
+        Ok(jio_consensus_core::api::BlockCount::new(
+            snap.virtual_blocks_processed,
+            snap.headers_processed,
+        ))
+    }
+
+    fn validate_mempool_transaction(
+        &self,
+        tx: &jio_consensus_core::tx::Transaction,
+    ) -> Result<(u64, u64), ConsensusCoreError> {
+        ConsensusEngine::validate_mempool_tx(self, tx).map_err(to_core_error)
+    }
+
+    fn get_virtual_daa_score(&self) -> Result<u64, ConsensusCoreError> {
+        Ok(self
+            .get_virtual_state()
+            .map_err(to_core_error)?
+            .map_or(0, |vs| vs.daa_score))
+    }
+
+    fn get_virtual_bits(&self) -> Result<u32, ConsensusCoreError> {
+        Ok(self
+            .get_virtual_state()
+            .map_err(to_core_error)?
+            .map_or(self.params.genesis.bits, |vs| vs.bits))
+    }
+
+    fn get_virtual_past_median_time(&self) -> Result<u64, ConsensusCoreError> {
+        Ok(self
+            .get_virtual_state()
+            .map_err(to_core_error)?
+            .map_or(self.params.genesis.timestamp, |vs| vs.past_median_time))
+    }
+
+    fn get_sink(&self) -> Result<Hash, ConsensusCoreError> {
+        Ok(self
+            .get_virtual_state()
+            .map_err(to_core_error)?
+            .map_or(self.params.genesis.hash, |vs| vs.ghostdag_data.selected_parent))
+    }
+
+    fn get_sink_timestamp(&self) -> Result<u64, ConsensusCoreError> {
+        let sink = self.get_sink()?;
+        Ok(ConsensusEngine::get_header(self, sink)
+            .map_err(to_core_error)?
+            .map_or(self.params.genesis.timestamp, |h| h.timestamp))
+    }
+
+    fn get_tips(&self) -> Result<Vec<Hash>, ConsensusCoreError> {
+        self.dag_tips().map_err(to_core_error)
+    }
+
+    fn get_header(&self, hash: Hash) -> Result<Option<Arc<Header>>, ConsensusCoreError> {
+        Ok(ConsensusEngine::get_header(self, hash)
+            .map_err(to_core_error)?
+            .map(Arc::new))
+    }
+
+    fn get_block(&self, hash: Hash) -> Result<Option<Block>, ConsensusCoreError> {
+        ConsensusEngine::get_block(self, hash).map_err(to_core_error)
+    }
+
+    fn get_block_parents(&self, hash: Hash) -> Result<Option<Arc<Vec<Hash>>>, ConsensusCoreError> {
+        if !self.headers.has(hash).map_err(|e| to_core_error(e.into()))? {
+            return Ok(None);
+        }
+        let parents = self
+            .relations
+            .get_parents(hash)
+            .map_err(|e| to_core_error(e.into()))?;
+        Ok(Some(Arc::new(parents)))
+    }
+
+    fn get_block_children(&self, hash: Hash) -> Result<Option<Vec<Hash>>, ConsensusCoreError> {
+        if !self.headers.has(hash).map_err(|e| to_core_error(e.into()))? {
+            return Ok(None);
+        }
+        let children = self
+            .relations
+            .get_children(hash)
+            .map_err(|e| to_core_error(e.into()))?;
+        Ok(Some(children))
+    }
+
+    fn get_block_status(&self, hash: Hash) -> Result<Option<BlockStatus>, ConsensusCoreError> {
+        self.statuses.get(hash).map_err(|e| to_core_error(e.into()))
+    }
+
+    fn get_block_acceptance_data(
+        &self,
+        hash: Hash,
+    ) -> Result<Option<Arc<jio_consensus_core::acceptance_data::AcceptanceData>>, ConsensusCoreError>
+    {
+        Ok(self
+            .storage
+            .acceptance_data
+            .get(hash)
+            .map_err(|e| to_core_error(e.into()))?
+            .map(Arc::new))
+    }
+
+    fn is_chain_ancestor_of(&self, low: Hash, high: Hash) -> Result<bool, ConsensusCoreError> {
+        crate::processes::reachability::inquirer::ReachabilityInquirer::new(&self.reachability)
+            .is_chain_ancestor_of(low, high)
+            .map_err(|e| to_core_error(e.into()))
+    }
+
+    fn pruning_point(&self) -> Hash {
+        self.params.genesis.hash
+    }
+
+    fn creation_timestamp(&self) -> u64 {
+        self.params.genesis.timestamp
     }
 }
 
