@@ -5,20 +5,27 @@ services:
       dockerfile: deploy.dockerfile
     container_name: jiopad
     restart: unless-stopped
+    environment:
+      JIOPAD_BOOTSTRAP_PEERS: ${JIOPAD_BOOTSTRAP_PEERS:-}
+      JIOPAD_DISABLE_DNS_SEEDING: ${JIOPAD_DISABLE_DNS_SEEDING:-false}
+      JIOPAD_MINE: ${JIOPAD_MINE:-false}
     command:
-      - "--devnet"
+      - "--testnet"
       - "--utxoindex"
       - "--appdir"
       - "/data"
       - "--rpc-listen"
       - "0.0.0.0:17110"
       - "--p2p-listen"
-      - "0.0.0.0:17111"
+      - "0.0.0.0:16211"
       - "--grpc-listen"
       - "0.0.0.0:17112"
+      - "--health-listen"
+      - "0.0.0.0:16212"
     ports:
+      - "16211:16211"
+      - "16212:16212"
       - "17110:17110"
-      - "17111:17111"
       - "17112:17112"
     volumes:
       - jiopad-data:/data
@@ -26,3 +33,4 @@ services:
 
 volumes:
   jiopad-data:
+

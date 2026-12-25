@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -46,10 +46,11 @@ impl Service for HttpHealthService {
     }
 
     fn start(&mut self) -> Result<(), CoreError> {
-        let listener = TcpListener::bind(self.listen_addr).map_err(|e| CoreError::ServiceFailed {
-            service: self.name().to_string(),
-            reason: e.to_string(),
-        })?;
+        let listener =
+            TcpListener::bind(self.listen_addr).map_err(|e| CoreError::ServiceFailed {
+                service: self.name().to_string(),
+                reason: e.to_string(),
+            })?;
         listener
             .set_nonblocking(true)
             .map_err(|e| CoreError::ServiceFailed {
@@ -101,8 +102,30 @@ impl Service for HttpHealthService {
 struct P2pService<S: KeyValueStore + 'static> {
     listen_addr: SocketAddr,
     connect_peers: Vec<SocketAddr>,
+    enable_dns_seeding: bool,
     node: Arc<JiopadNode<S>>,
     shutdown: ShutdownSignal,
+}
+
+fn spawn_peer_connector<S: KeyValueStore + 'static>(
+    node: Arc<JiopadNode<S>>,
+    peer: SocketAddr,
+    shutdown: ShutdownSignal,
+) {
+    log_info(&format!("Dialing outbound peer {peer}"));
+    thread::spawn(move || {
+        while !shutdown.is_triggered() {
+            if let Err(err) = node.connect_p2p_peer(peer) {
+                log_info(&format!("Peer {peer} disconnected: {err}"));
+            }
+            for _ in 0..50 {
+                if shutdown.is_triggered() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    });
 }
 
 impl<S: KeyValueStore + 'static> Service for P2pService<S> {
@@ -152,13 +175,65 @@ impl<S: KeyValueStore + 'static> Service for P2pService<S> {
             }
         });
 
-        for &peer in &self.connect_peers {
-            let dial_node = Arc::clone(&self.node);
-            log_info(&format!("Dialing outbound peer {peer}"));
-            thread::spawn(move || {
-                let _ = dial_node.connect_p2p_peer(peer);
-            });
-        }
+        let node = Arc::clone(&self.node);
+        let shutdown = self.shutdown.clone();
+        let configured_peers = self.connect_peers.clone();
+        let seeders = if configured_peers.is_empty() && self.enable_dns_seeding {
+            node.consensus_manager.params().dns_seeders.to_vec()
+        } else {
+            Vec::new()
+        };
+        let seed_port = node.consensus_manager.params().default_p2p_port();
+        thread::spawn(move || {
+            if !configured_peers.is_empty() {
+                for peer in configured_peers {
+                    if shutdown.is_triggered() {
+                        break;
+                    }
+                    spawn_peer_connector(Arc::clone(&node), peer, shutdown.clone());
+                }
+                return;
+            }
+            if seeders.is_empty() {
+                log_info(
+                    "DNS seeding is disabled or no seeders are configured; waiting for inbound peers",
+                );
+                return;
+            }
+
+            let mut discovered = Vec::new();
+            while !shutdown.is_triggered() {
+                for seeder in &seeders {
+                    if shutdown.is_triggered() {
+                        break;
+                    }
+                    let endpoint = format!("{seeder}:{seed_port}");
+                    match endpoint.to_socket_addrs() {
+                        Ok(addresses) => {
+                            for peer in addresses {
+                                if discovered.contains(&peer) {
+                                    continue;
+                                }
+                                discovered.push(peer);
+                                spawn_peer_connector(Arc::clone(&node), peer, shutdown.clone());
+                            }
+                        }
+                        Err(err) => {
+                            log_info(&format!("Could not resolve DNS seeder {seeder}: {err}"))
+                        }
+                    }
+                }
+                if discovered.is_empty() {
+                    log_info("No bootstrap peers resolved; retrying DNS seeders in 60 seconds");
+                }
+                for _ in 0..300 {
+                    if shutdown.is_triggered() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+        });
         Ok(())
     }
 
@@ -501,6 +576,7 @@ fn build_core_for_node<S: KeyValueStore + 'static>(
     core.bind_service(Box::new(P2pService {
         listen_addr: args.p2p_listen,
         connect_peers: args.connect_peers.clone(),
+        enable_dns_seeding: !args.disable_dns_seeding,
         node: Arc::clone(&node),
         shutdown: shutdown.clone(),
     }));

@@ -24,3 +24,5 @@ jio-rpc-core.workspace = true
 jio-utils.workspace = true
 jio-utils-alloc.workspace = true
 jio-wrpc-server.workspace = true
+signal-hook.workspace = true
+

@@ -8,15 +8,19 @@ RUN cargo build --release --bin jiopad
 
 FROM debian:bookworm-slim AS runtime
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/target/release/jiopad /usr/local/bin/jiopad
 
 RUN mkdir -p /data
 VOLUME ["/data"]
 
-# 16211: HTTP health, 17110: wRPC, 17111: P2P, 17112: gRPC
-EXPOSE 16211 17110 17111 17112
+# 16211: testnet P2P, 16212: HTTP health, 17110: wRPC, 17112: gRPC
+EXPOSE 16211 16212 17110 17112
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD curl --fail --silent http://127.0.0.1:16212/health || exit 1
 
 ENTRYPOINT ["jiopad"]
-CMD ["--devnet", "--utxoindex", "--appdir", "/data", "--rpc-listen", "0.0.0.0:17110", "--p2p-listen", "0.0.0.0:17111", "--grpc-listen", "0.0.0.0:17112", "--health-listen", "0.0.0.0:16211"]
+CMD ["--testnet", "--utxoindex", "--appdir", "/data", "--rpc-listen", "0.0.0.0:17110", "--p2p-listen", "0.0.0.0:16211", "--grpc-listen", "0.0.0.0:17112", "--health-listen", "0.0.0.0:16212"]
+
