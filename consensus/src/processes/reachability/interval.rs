@@ -36,6 +36,19 @@ impl Interval {
         !self.is_empty() && !other.is_empty() && self.start <= other.start && other.end <= self.end
     }
 
+    /// Returns `true` if `self` strictly contains `other` (`self.contains(other) && self != other`).
+    pub const fn strictly_contains(self, other: Self) -> bool {
+        self.contains(other) && (self.start != other.start || self.end != other.end)
+    }
+
+    /// Returns `true` if `self` and `other` share at least one integer point.
+    pub const fn overlaps(self, other: Self) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self.start <= other.end
+            && other.start <= self.end
+    }
+
     /// Splits the remaining slack of `self` cleanly to allocate a sub-interval of `child_size`.
     pub const fn split_exact(self, child_size: u64) -> Option<(Self, Self)> {
         if child_size == 0 || self.size() < child_size {

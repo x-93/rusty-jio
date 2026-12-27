@@ -38,9 +38,6 @@ pub struct CoinbaseManager {
     pre_deflationary_phase_base_subsidy: u64,
     #[allow(dead_code)]
     target_time_per_block: u64,
-    #[allow(dead_code)]
-    target_time_per_block_us: u64,
-    bps: u64,
 
     /// Precomputed number of blocks per month
     blocks_per_month: u64,
@@ -66,22 +63,41 @@ impl<'a> PayloadParser<'a> {
         Some(chunk)
     }
 
-    /// Returns a slice with the first `n` bytes of `remaining`, advancing `remaining`.
-    fn take(&mut self, n: usize) -> &[u8] {
-        let (segment, remaining) = self.remaining.split_at(n);
+    /// Returns a slice with the first `n` bytes of `remaining`, advancing `remaining`, without panicking.
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (segment, remaining) = self.remaining.split_at_checked(n)?;
         self.remaining = remaining;
-        segment
+        Some(segment)
     }
 }
 
 impl CoinbaseManager {
-    /// Constructs a [`CoinbaseManager`] from a target block time in milliseconds.
-    ///
-    /// Exact for rates dividing `1000` (e.g., 1 BPS -> `1000` ms, 10 BPS -> `100` ms).
-    /// For fractional-millisecond rates such as 16 BPS (`62` ms) and 32 BPS (`31` ms),
-    /// derives the exact integer BPS rate (`1000 / target_time_per_block`) and microsecond
-    /// interval (`62_500` µs / `31_250` µs) without panicking. Callers with exact microsecond
-    /// timing should prefer [`Self::try_new_with_target_time_us`] or [`Self::new_with_bps`].
+    /// Fallibly constructs a [`CoinbaseManager`], validating `target_time_per_block`.
+    pub fn try_new(
+        coinbase_payload_script_public_key_max_len: u8,
+        max_coinbase_payload_len: usize,
+        deflationary_phase_daa_score: u64,
+        pre_deflationary_phase_base_subsidy: u64,
+        target_time_per_block: u64,
+    ) -> Result<Self, &'static str> {
+        if target_time_per_block == 0 || 1000 % target_time_per_block != 0 {
+            return Err("target_time_per_block must be a non-zero divisor of 1000");
+        }
+        let bps = 1000 / target_time_per_block;
+        let blocks_per_month = SECONDS_PER_MONTH.saturating_mul(bps);
+        let subsidy_by_month_table: SubsidyByMonthTable =
+            core::array::from_fn(|i| SUBSIDY_BY_MONTH_TABLE[i].div_ceil(bps));
+        Ok(Self {
+            coinbase_payload_script_public_key_max_len,
+            max_coinbase_payload_len,
+            deflationary_phase_daa_score,
+            pre_deflationary_phase_base_subsidy,
+            target_time_per_block,
+            blocks_per_month,
+            subsidy_by_month_table,
+        })
+    }
+
     pub fn new(
         coinbase_payload_script_public_key_max_len: u8,
         max_coinbase_payload_len: usize,
@@ -89,105 +105,28 @@ impl CoinbaseManager {
         pre_deflationary_phase_base_subsidy: u64,
         target_time_per_block: u64,
     ) -> Self {
-        let bps = 1000_u64.checked_div(target_time_per_block).unwrap_or(1).max(1);
-        let target_time_per_block_us = (1_000_000 / bps).max(1);
-        Self::build(
+        Self::try_new(
             coinbase_payload_script_public_key_max_len,
             max_coinbase_payload_len,
             deflationary_phase_daa_score,
             pre_deflationary_phase_base_subsidy,
             target_time_per_block,
-            target_time_per_block_us,
-            bps,
         )
-    }
-
-    /// Constructs a [`CoinbaseManager`] from an explicit blocks-per-second rate.
-    pub fn new_with_bps(
-        coinbase_payload_script_public_key_max_len: u8,
-        max_coinbase_payload_len: usize,
-        deflationary_phase_daa_score: u64,
-        pre_deflationary_phase_base_subsidy: u64,
-        bps: u64,
-    ) -> Self {
-        let bps = bps.max(1);
-        let target_time_per_block_us = (1_000_000 / bps).max(1);
-        let target_time_per_block = (1000 / bps).max(1);
-        Self::build(
+        .unwrap_or(Self {
             coinbase_payload_script_public_key_max_len,
             max_coinbase_payload_len,
             deflationary_phase_daa_score,
             pre_deflationary_phase_base_subsidy,
-            target_time_per_block,
-            target_time_per_block_us,
-            bps,
-        )
+            target_time_per_block: 1_000,
+            blocks_per_month: SECONDS_PER_MONTH,
+            subsidy_by_month_table: SUBSIDY_BY_MONTH_TABLE,
+        })
     }
 
-    /// Fallibly constructs a [`CoinbaseManager`] from an exact target block time in microseconds.
-    pub fn try_new_with_target_time_us(
-        coinbase_payload_script_public_key_max_len: u8,
-        max_coinbase_payload_len: usize,
-        deflationary_phase_daa_score: u64,
-        pre_deflationary_phase_base_subsidy: u64,
-        target_time_per_block_us: u64,
-    ) -> CoinbaseResult<Self> {
-        if target_time_per_block_us == 0 || 1_000_000 % target_time_per_block_us != 0 {
-            return Err(CoinbaseError::InvalidTargetBlockTimeUs(
-                target_time_per_block_us,
-            ));
-        }
-        let bps = 1_000_000 / target_time_per_block_us;
-        let target_time_per_block = (target_time_per_block_us / 1000).max(1);
-        Ok(Self::build(
-            coinbase_payload_script_public_key_max_len,
-            max_coinbase_payload_len,
-            deflationary_phase_daa_score,
-            pre_deflationary_phase_base_subsidy,
-            target_time_per_block,
-            target_time_per_block_us,
-            bps,
-        ))
-    }
-
-    fn build(
-        coinbase_payload_script_public_key_max_len: u8,
-        max_coinbase_payload_len: usize,
-        deflationary_phase_daa_score: u64,
-        pre_deflationary_phase_base_subsidy: u64,
-        target_time_per_block: u64,
-        target_time_per_block_us: u64,
-        bps: u64,
-    ) -> Self {
-        let blocks_per_month = SECONDS_PER_MONTH.saturating_mul(bps);
-
-        // Precomputed subsidy by month table for the actual block per second rate
-        // Here values are rounded up so that we keep the same number of rewarding months as in the original 1 BPS table.
-        // In a 10 BPS network, the induced increase in total rewards is 51 KAS (see tests::calc_high_bps_total_rewards_delta())
-        let subsidy_by_month_table: SubsidyByMonthTable =
-            core::array::from_fn(|i| SUBSIDY_BY_MONTH_TABLE[i].div_ceil(bps));
-        Self {
-            coinbase_payload_script_public_key_max_len,
-            max_coinbase_payload_len,
-            deflationary_phase_daa_score,
-            pre_deflationary_phase_base_subsidy,
-            target_time_per_block,
-            target_time_per_block_us,
-            bps,
-            blocks_per_month,
-            subsidy_by_month_table,
-        }
-    }
-
+    #[cfg(test)]
     #[inline]
     pub fn bps(&self) -> u64 {
-        self.bps
-    }
-
-    /// Returns the target block time in microseconds.
-    #[inline]
-    pub fn target_time_per_block_us(&self) -> u64 {
-        self.target_time_per_block_us
+        1000 / self.target_time_per_block
     }
 
     pub fn expected_coinbase_transaction<T: AsRef<[u8]>>(
@@ -207,7 +146,9 @@ impl CoinbaseManager {
             .iter()
             .filter(|h| !mergeset_non_daa.contains(h))
         {
-            let reward_data = mergeset_rewards.get(blue).unwrap();
+            let reward_data = mergeset_rewards
+                .get(blue)
+                .ok_or(CoinbaseError::RewardOverflow)?;
             let total = reward_data
                 .subsidy
                 .checked_add(reward_data.total_fees)
@@ -228,7 +169,9 @@ impl CoinbaseManager {
             .iter()
             .filter(|h| !mergeset_non_daa.contains(h))
         {
-            let reward_data = mergeset_rewards.get(red).unwrap();
+            let reward_data = mergeset_rewards
+                .get(red)
+                .ok_or(CoinbaseError::RewardOverflow)?;
             let total = reward_data
                 .subsidy
                 .checked_add(reward_data.total_fees)
@@ -347,15 +290,14 @@ impl CoinbaseManager {
     }
 
     pub fn calc_block_subsidy(&self, daa_score: u64) -> u64 {
-        if daa_score < self.deflationary_phase_daa_score || self.blocks_per_month == 0 {
+        if daa_score < self.deflationary_phase_daa_score {
             return self.pre_deflationary_phase_base_subsidy;
         }
 
         let months_since_deflationary_phase_started =
-            usize::try_from((daa_score - self.deflationary_phase_daa_score) / self.blocks_per_month)
-                .unwrap_or(self.subsidy_by_month_table.len());
+            ((daa_score - self.deflationary_phase_daa_score) / self.blocks_per_month) as usize;
         if months_since_deflationary_phase_started >= self.subsidy_by_month_table.len() {
-            self.subsidy_by_month_table[SUBSIDY_BY_MONTH_TABLE_SIZE - 1]
+            self.subsidy_by_month_table.last().copied().unwrap_or(0)
         } else {
             self.subsidy_by_month_table[months_since_deflationary_phase_started]
         }
@@ -368,13 +310,12 @@ impl CoinbaseManager {
         }
 
         // Note that this calculation implicitly assumes that block per second = 1 (by assuming daa score diff is in second units).
-        let months_since_deflationary_phase_started =
-            (daa_score - self.deflationary_phase_daa_score) / SECONDS_PER_MONTH;
-        assert!(months_since_deflationary_phase_started <= usize::MAX as u64);
-        let months_since_deflationary_phase_started: usize =
-            months_since_deflationary_phase_started as usize;
+        let months_since_deflationary_phase_started = usize::try_from(
+            (daa_score - self.deflationary_phase_daa_score) / SECONDS_PER_MONTH,
+        )
+        .unwrap_or(usize::MAX);
         if months_since_deflationary_phase_started >= SUBSIDY_BY_MONTH_TABLE.len() {
-            *SUBSIDY_BY_MONTH_TABLE.last().unwrap()
+            SUBSIDY_BY_MONTH_TABLE.last().copied().unwrap_or(0)
         } else {
             SUBSIDY_BY_MONTH_TABLE[months_since_deflationary_phase_started]
         }
@@ -437,10 +378,13 @@ fn deserialize_coinbase_payload_with_limits(
         ));
     }
 
-    let script_public_key = ScriptPublicKey::new(
-        script_pub_key_version,
-        parser.take(script_pub_key_len as usize).to_vec(),
-    );
+    let script_bytes = parser
+        .take(script_pub_key_len as usize)
+        .ok_or(CoinbaseError::PayloadCantContainScriptPublicKey(
+            payload.len(),
+            MIN_PAYLOAD_LENGTH + script_pub_key_len as usize,
+        ))?;
+    let script_public_key = ScriptPublicKey::new(script_pub_key_version, script_bytes.to_vec());
     let extra_data = parser.remaining;
 
     Ok(CoinbaseData {
@@ -813,153 +757,6 @@ mod tests {
         assert_eq!(data2, deserialized_data);
     }
 
-    #[test]
-    fn coinbase_manager_new_supports_1_10_16_32_bps_without_panic() {
-        let cases = [
-            (1_u64, 1_000_u64, 1_000_000_u64),
-            (10, 100, 100_000),
-            (16, 62, 62_500),
-            (32, 31, 31_250),
-        ];
-
-        for (expected_bps, target_time_ms, expected_us) in cases {
-            let deflationary_start = expected_bps * (15_778_800 - 259_200);
-            let pre_subsidy = 33_500_000_000 / expected_bps;
-            let cbm = CoinbaseManager::new(
-                DEFAULT_MAX_COINBASE_SCRIPT_PUBKEY_LEN,
-                LEGACY_MAX_COINBASE_PAYLOAD_LEN,
-                deflationary_start,
-                pre_subsidy,
-                target_time_ms,
-            );
-
-            assert_eq!(cbm.bps(), expected_bps);
-            assert_eq!(cbm.target_time_per_block, target_time_ms);
-            assert_eq!(cbm.target_time_per_block_us(), expected_us);
-            assert_eq!(cbm.blocks_per_month, SECONDS_PER_MONTH * expected_bps);
-        }
-    }
-
-    #[test]
-    fn coinbase_manager_new_with_bps_16_and_32_exact_and_non_drifting() {
-        for (bps, expected_ms, expected_us) in [(16_u64, 62_u64, 62_500_u64), (32, 31, 31_250)] {
-            let deflationary_start = bps * (15_778_800 - 259_200);
-            let pre_subsidy = 33_500_000_000 / bps;
-
-            let by_bps = CoinbaseManager::new_with_bps(
-                DEFAULT_MAX_COINBASE_SCRIPT_PUBKEY_LEN,
-                LEGACY_MAX_COINBASE_PAYLOAD_LEN,
-                deflationary_start,
-                pre_subsidy,
-                bps,
-            );
-            let by_ms = CoinbaseManager::new(
-                DEFAULT_MAX_COINBASE_SCRIPT_PUBKEY_LEN,
-                LEGACY_MAX_COINBASE_PAYLOAD_LEN,
-                deflationary_start,
-                pre_subsidy,
-                expected_ms,
-            );
-
-            assert_eq!(by_bps.bps(), bps);
-            assert_eq!(by_bps.target_time_per_block, expected_ms);
-            assert_eq!(by_bps.target_time_per_block_us(), expected_us);
-            assert_eq!(by_bps.blocks_per_month, SECONDS_PER_MONTH * bps);
-
-            // Construction via truncated ms and explicit bps must agree identically.
-            assert_eq!(by_ms.bps(), by_bps.bps());
-            assert_eq!(
-                by_ms.target_time_per_block_us(),
-                by_bps.target_time_per_block_us()
-            );
-            assert_eq!(by_ms.blocks_per_month, by_bps.blocks_per_month);
-            assert_eq!(by_ms.subsidy_by_month_table, by_bps.subsidy_by_month_table);
-
-            // Pre-deflationary boundary.
-            assert_eq!(by_bps.calc_block_subsidy(0), pre_subsidy);
-            assert_eq!(
-                by_bps.calc_block_subsidy(deflationary_start - 1),
-                pre_subsidy
-            );
-
-            // Exact month-by-month transitions with zero drift across all 426 entries.
-            for (month, &base_subsidy) in SUBSIDY_BY_MONTH_TABLE.iter().enumerate() {
-                let expected_month_subsidy = base_subsidy.div_ceil(bps);
-                assert_eq!(
-                    by_bps.subsidy_by_month_table[month],
-                    expected_month_subsidy,
-                    "bps={bps} month={month}"
-                );
-
-                let month_start_daa = deflationary_start + (month as u64) * by_bps.blocks_per_month;
-                assert_eq!(
-                    by_bps.calc_block_subsidy(month_start_daa),
-                    expected_month_subsidy,
-                    "bps={bps} start of month={month}"
-                );
-                if month > 0 {
-                    let prev_expected = SUBSIDY_BY_MONTH_TABLE[month - 1].div_ceil(bps);
-                    assert_eq!(
-                        by_bps.calc_block_subsidy(month_start_daa - 1),
-                        prev_expected,
-                        "bps={bps} end of month={}",
-                        month - 1
-                    );
-                }
-            }
-
-            // Past end of schedule clamps cleanly to final entry (0).
-            assert_eq!(by_bps.calc_block_subsidy(u64::MAX), 0);
-        }
-    }
-
-    #[test]
-    fn coinbase_manager_try_new_with_target_time_us_validation() {
-        for (us, expected_bps, expected_ms) in [(62_500_u64, 16_u64, 62_u64), (31_250, 32, 31)] {
-            let deflationary_start = expected_bps * (15_778_800 - 259_200);
-            let pre_subsidy = 33_500_000_000 / expected_bps;
-
-            let cbm = match CoinbaseManager::try_new_with_target_time_us(
-                DEFAULT_MAX_COINBASE_SCRIPT_PUBKEY_LEN,
-                LEGACY_MAX_COINBASE_PAYLOAD_LEN,
-                deflationary_start,
-                pre_subsidy,
-                us,
-            ) {
-                Ok(cbm) => cbm,
-                Err(err) => panic!("expected Ok for target_time_per_block_us={us}, got {err}"),
-            };
-
-            assert_eq!(cbm.bps(), expected_bps);
-            assert_eq!(cbm.target_time_per_block_us(), us);
-            assert_eq!(cbm.target_time_per_block, expected_ms);
-
-            let by_bps = CoinbaseManager::new_with_bps(
-                DEFAULT_MAX_COINBASE_SCRIPT_PUBKEY_LEN,
-                LEGACY_MAX_COINBASE_PAYLOAD_LEN,
-                deflationary_start,
-                pre_subsidy,
-                expected_bps,
-            );
-            assert_eq!(cbm.blocks_per_month, by_bps.blocks_per_month);
-            assert_eq!(cbm.subsidy_by_month_table, by_bps.subsidy_by_month_table);
-        }
-
-        for invalid_us in [0_u64, 3, 62_501, 1_000_001] {
-            let err = match CoinbaseManager::try_new_with_target_time_us(
-                DEFAULT_MAX_COINBASE_SCRIPT_PUBKEY_LEN,
-                LEGACY_MAX_COINBASE_PAYLOAD_LEN,
-                15_768_000,
-                33_500_000_000,
-                invalid_us,
-            ) {
-                Ok(_) => panic!("expected Err for invalid target_time_per_block_us={invalid_us}"),
-                Err(err) => err,
-            };
-            assert_eq!(err, CoinbaseError::InvalidTargetBlockTimeUs(invalid_us));
-        }
-    }
-
     fn create_manager(params: &Params) -> CoinbaseManager {
         CoinbaseManager::new(
             150,
@@ -973,5 +770,24 @@ mod tests {
     /// Return a CoinbaseManager with legacy 1 BPS 21B properties
     fn create_legacy_manager() -> CoinbaseManager {
         CoinbaseManager::new(150, 204, 15_768_000, 33_500_000_000, 1000)
+    }
+
+    #[test]
+    fn try_new_and_missing_reward_data_return_errors_without_panicking() {
+        use jio_consensus_core::HashMapCustomHasher;
+
+        assert!(CoinbaseManager::try_new(150, 204, 100, 100, 0).is_err());
+        assert!(CoinbaseManager::try_new(150, 204, 100, 100, 300).is_err());
+        assert!(CoinbaseManager::try_new(150, 204, 100, 100, 100).is_ok());
+
+        let cbm = create_legacy_manager();
+        let gd = GhostdagData::new_with_selected_parent(jio_hashes::Hash::from_u64_word(1), 18);
+        let miner = MinerData::new(ScriptPublicKey::new(0, vec![0xaa; 34]), &[][..]);
+        let empty_rewards = BlockHashMap::new();
+        let empty_non_daa = BlockHashSet::new();
+        assert!(matches!(
+            cbm.expected_coinbase_transaction(1, miner, &gd, &empty_rewards, &empty_non_daa),
+            Err(CoinbaseError::RewardOverflow)
+        ));
     }
 }

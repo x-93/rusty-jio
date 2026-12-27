@@ -43,4 +43,14 @@ impl<S: KeyValueStore> DbBlockTransactionsStore<S> {
         };
         Ok(Some(decode_borsh(&raw)?))
     }
+
+    /// Returns `true` if a transaction body is stored for `hash` without deserializing it.
+    pub fn has(&self, hash: Hash) -> Result<bool, DbError> {
+        self.access.has(hash.as_ref())
+    }
+
+    /// Deletes the transaction body for `hash` from both disk and the in-memory LRU cache.
+    pub fn delete(&self, hash: Hash) -> Result<(), DbError> {
+        self.access.delete(hash.as_ref())
+    }
 }

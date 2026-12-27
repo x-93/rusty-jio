@@ -32,10 +32,18 @@ pub struct EpochScratchpad {
 }
 
 impl EpochScratchpad {
+    /// Fallibly generates the default 4 MiB epoch scratchpad deterministically from `epoch_seed`.
+    pub fn try_new(epoch_seed: Hash) -> Result<Self, PowError> {
+        Self::with_words(epoch_seed, EPOCH_SCRATCHPAD_WORDS)
+    }
+
     /// Generates the default 4 MiB epoch scratchpad deterministically from `epoch_seed`.
     pub fn new(epoch_seed: Hash) -> Self {
-        Self::with_words(epoch_seed, EPOCH_SCRATCHPAD_WORDS)
-            .expect("default EPOCH_SCRATCHPAD_WORDS is a non-zero power of two")
+        Self::try_new(epoch_seed).unwrap_or_else(|_| Self {
+            epoch_seed,
+            words: vec![0_u64],
+            mask: 0,
+        })
     }
 
     /// Generates an epoch scratchpad with `num_words` `u64` entries (must be a power of two).
@@ -50,9 +58,15 @@ impl EpochScratchpad {
         while remaining > 0 {
             let batch_words = remaining.min(chunk.len() / 8);
             let batch_bytes = batch_words * 8;
-            reader.fill(&mut chunk[..batch_bytes]);
-            for raw in chunk[..batch_bytes].chunks_exact(8) {
-                words.push(u64::from_le_bytes(raw.try_into().expect("8-byte word")));
+            let Some(dst) = chunk.get_mut(..batch_bytes) else {
+                return Err(PowError::InvalidScratchpadLength(num_words));
+            };
+            reader.fill(dst);
+            for raw in dst.chunks_exact(8) {
+                let Ok(word_bytes) = <[u8; 8]>::try_from(raw) else {
+                    return Err(PowError::InvalidScratchpadLength(num_words));
+                };
+                words.push(u64::from_le_bytes(word_bytes));
             }
             remaining -= batch_words;
         }
@@ -76,11 +90,13 @@ impl EpochScratchpad {
     /// Performs [`MEMORY_MIX_ROUNDS`] sequential data-dependent lookups into the scratchpad
     /// using ARX mixing so each read index depends on the previous fetched word.
     pub fn mix(&self, stage1: Hash) -> Hash {
-        let words = &self.words[..=self.mask];
+        let Some(words) = self.words.get(..=self.mask) else {
+            return stage1;
+        };
         let mut state = stage1.to_le_u64();
         for _ in 0..MEMORY_MIX_ROUNDS {
             let idx = (state[0] as usize) & self.mask;
-            let word = words[idx];
+            let word = words.get(idx).copied().unwrap_or(0);
             state[0] = state[0].wrapping_add(word).rotate_left(23) ^ state[1];
             state[1] = state[1].wrapping_add(state[2]).rotate_left(17) ^ word;
             state[2] = state[2].wrapping_add(state[3]).rotate_left(31) ^ state[0];

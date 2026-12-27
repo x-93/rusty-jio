@@ -246,11 +246,31 @@ impl<S: KeyValueStore + 'static> Service for P2pService<S> {
 
         for &peer in &self.connect_peers {
             let dial_node = Arc::clone(&self.node);
+            let dial_shutdown = self.shutdown.clone();
             log_info(&format!("Dialing outbound peer {peer}"));
             if let Ok(dial_handle) = thread::Builder::new()
                 .name(format!("p2p-dial-{peer}"))
                 .spawn(move || {
-                    let _ = dial_node.connect_p2p_peer(peer);
+                    let mut backoff = Duration::from_secs(1);
+                    while !dial_shutdown.is_triggered() {
+                        match dial_node.connect_p2p_peer(peer) {
+                            Ok(()) => backoff = Duration::from_secs(1),
+                            Err(err) => {
+                                log_info(&format!("Outbound peer {peer} unreachable: {err}"));
+                            }
+                        }
+                        if dial_shutdown.is_triggered() {
+                            break;
+                        }
+                        log_info(&format!("Reconnecting to outbound peer {peer} in {:?}", backoff));
+                        let mut remaining = backoff;
+                        while !remaining.is_zero() && !dial_shutdown.is_triggered() {
+                            let step = remaining.min(Duration::from_millis(200));
+                            thread::sleep(step);
+                            remaining = remaining.saturating_sub(step);
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(10));
+                    }
                 })
             {
                 self.handles.push(dial_handle);
@@ -464,6 +484,7 @@ impl<S: KeyValueStore + 'static> Service for BlockEventLoggerService<S> {
                             log_info(&format!(
                                 "Accepted block {hash} (daa_score={daa}, txs={txs}, coinbase={reward_jio:.2} JIO, supply={supply_jio:.2} JIO)"
                             ));
+                            node.broadcast_block_inv(hash);
                         }
                         Ok(_) => {}
                         Err(jio_utils::channel::ChannelError::Empty) => {

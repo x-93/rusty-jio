@@ -73,29 +73,30 @@ fn verify_input_script(
 ) -> Result<(), TxValidationError> {
     let spk = entry.script_public_key.script();
     let script_class = ScriptClass::from_script(spk);
-    let sighash_byte = *input
+    let (&sighash_byte, rest) = input
         .signature_script
-        .first()
+        .split_first()
         .ok_or(TxScriptError::InvalidScript)?;
     let hash_type = SigHashType::from_u8(sighash_byte).map_err(|_| TxScriptError::InvalidScript)?;
     let sighash = calc_signature_hash(verifiable_tx, idx, hash_type, reused)?;
-    let rest = &input.signature_script[1..];
 
     match script_class {
         ScriptClass::PubKey => {
             let pk = match spk.len() {
-                34 => &spk[1..33],
-                35 => &spk[2..34],
+                34 => spk.get(1..33).ok_or(TxScriptError::InvalidScript)?,
+                35 => spk.get(2..34).ok_or(TxScriptError::InvalidScript)?,
                 _ => return Err(TxScriptError::InvalidScript.into()),
             };
             verify_pq_signature(SigAlgorithm::Secp256k1, pk, rest, &sighash)?;
         }
         ScriptClass::PubKeyMLDSA => {
-            let pk = &spk[1..spk.len() - 1];
+            let end = spk.len().checked_sub(1).ok_or(TxScriptError::InvalidScript)?;
+            let pk = spk.get(1..end).ok_or(TxScriptError::InvalidScript)?;
             verify_pq_signature(SigAlgorithm::MlDsa65, pk, rest, &sighash)?;
         }
         ScriptClass::PubKeySLHDSA => {
-            let pk = &spk[1..spk.len() - 1];
+            let end = spk.len().checked_sub(1).ok_or(TxScriptError::InvalidScript)?;
+            let pk = spk.get(1..end).ok_or(TxScriptError::InvalidScript)?;
             verify_pq_signature(SigAlgorithm::SlhDsaShake128s, pk, rest, &sighash)?;
         }
         ScriptClass::PubKeyHashPQ | ScriptClass::PubKeyHybrid => {
@@ -115,7 +116,7 @@ fn verify_input_script(
                 .into());
             }
             let (sig, pk) = sig_and_pk.split_at(sig_len);
-            let expected_hash = &spk[1..33];
+            let expected_hash = spk.get(1..33).ok_or(TxScriptError::InvalidScript)?;
             if blake3::hash(pk).as_bytes() != expected_hash {
                 return Err(TxScriptError::SignatureVerificationFailed.into());
             }
@@ -201,5 +202,45 @@ mod tests {
             PopulatedTransaction::try_new(&tx, vec![UtxoEntry::new(10_000, spk, 50, true)])
                 .expect("populated");
         assert_eq!(validate_populated_transaction(&mature, 150, 100), Ok(1_000));
+    }
+
+    #[test]
+    fn rejects_malformed_and_short_script_slices_without_panicking() {
+        let tx = Transaction::new(
+            TX_VERSION,
+            vec![TransactionInput::new(
+                TransactionOutpoint::new(Hash::from_u64_word(1), 0),
+                vec![SigHashType::All.to_u8()],
+                0,
+                1,
+            )],
+            vec![TransactionOutput::new(
+                1_000,
+                ScriptPublicKey::new(0, vec![0xaa; 34]),
+            )],
+            0,
+            SubnetworkId::NATIVE,
+            0,
+            Vec::new(),
+        );
+        // Short / malformed PubKey, empty, and truncated scripts must return Err (no slice panic).
+        for bad_script in [
+            vec![],
+            vec![0x20, 0xaa, 0xac],
+            vec![0x76, 0xa9],
+            vec![0x00, 0xac],
+        ] {
+            let pop = PopulatedTransaction::try_new(
+                &tx,
+                vec![UtxoEntry::new(
+                    10_000,
+                    ScriptPublicKey::new(0, bad_script),
+                    0,
+                    false,
+                )],
+            )
+            .expect("populated");
+            assert!(validate_populated_transaction(&pop, 200, 100).is_err());
+        }
     }
 }

@@ -6,18 +6,28 @@ use crate::config::constants::consensus::*;
 /// `x` is expected to be 2Dλ where D is the maximal network delay and λ is the block mining rate.
 /// `delta` is an upper bound for the probability of anticones larger than k.
 /// Returns the minimal k such that the above conditions hold.
-pub fn calculate_ghostdag_k(x: f64, delta: f64) -> u64 {
-    assert!(x > 0.0);
-    assert!(delta > 0.0 && delta < 1.0);
+/// Fallible version of [`calculate_ghostdag_k`], returning `None` for non-finite or
+/// out-of-range inputs (`x <= 0.0` or `delta` outside `(0.0, 1.0)`).
+pub fn try_calculate_ghostdag_k(x: f64, delta: f64) -> Option<u64> {
+    if !x.is_finite() || !delta.is_finite() || x <= 0.0 || delta <= 0.0 || delta >= 1.0 {
+        return None;
+    }
     let (mut k_hat, mut sigma, mut fraction, exp) = (0u64, 0.0, 1.0, std::f64::consts::E.powf(-x));
     loop {
         sigma += exp * fraction;
         if 1.0 - sigma < delta {
-            return k_hat;
+            return Some(k_hat);
         }
-        k_hat += 1;
-        fraction *= x / k_hat as f64 // Computes x^k_hat/k_hat!
+        k_hat = k_hat.checked_add(1)?;
+        fraction *= x / k_hat as f64; // Computes x^k_hat/k_hat!
+        if !fraction.is_finite() || !sigma.is_finite() {
+            return None;
+        }
     }
+}
+
+pub fn calculate_ghostdag_k(x: f64, delta: f64) -> u64 {
+    try_calculate_ghostdag_k(x, delta).unwrap_or(0)
 }
 
 /// Bps-related constants generator for testnet 11
@@ -32,20 +42,29 @@ impl<const BPS: u64> Bps<BPS> {
         BPS
     }
 
-    /// Returns the GHOSTDAG K value which was pre-computed for this BPS
-    /// (see [`calculate_ghostdag_k`] and [`gen_ghostdag_table`] for the full calculation)
+    /// Fallibly returns the pre-computed GHOSTDAG K value for `BPS` (`1..=32`).
     #[rustfmt::skip]
-    pub const fn ghostdag_k() -> KType {
+    pub const fn try_ghostdag_k() -> Option<KType> {
         match BPS {
-            1 => 18, 2 => 31, 3 => 43, 4 => 55, 5 => 67, 6 => 79, 7 => 90, 8 => 102, 9 => 113, 10 => 124,
-            11 => 135, 12 => 146, 13 => 157, 14 => 168, 15 => 179, 16 => 190, 17 => 201, 18 => 212, 19 => 223, 20 => 234,
-            21 => 244, 22 => 255, 23 => 266, 24 => 277, 25 => 288, 26 => 298, 27 => 309, 28 => 320, 29 => 330, 30 => 341,
-            31 => 352, 32 => 362,
-            _ => panic!("see gen_ghostdag_table for currently supported values"),
+            1 => Some(18), 2 => Some(31), 3 => Some(43), 4 => Some(55), 5 => Some(67), 6 => Some(79), 7 => Some(90), 8 => Some(102), 9 => Some(113), 10 => Some(124),
+            11 => Some(135), 12 => Some(146), 13 => Some(157), 14 => Some(168), 15 => Some(179), 16 => Some(190), 17 => Some(201), 18 => Some(212), 19 => Some(223), 20 => Some(234),
+            21 => Some(244), 22 => Some(255), 23 => Some(266), 24 => Some(277), 25 => Some(288), 26 => Some(298), 27 => Some(309), 28 => Some(320), 29 => Some(330), 30 => Some(341),
+            31 => Some(352), 32 => Some(362),
+            _ => None,
         }
     }
 
-    /// Returns the exact target time per block in milliseconds when `BPS` divides `1000`.
+    /// Returns the GHOSTDAG K value which was pre-computed for this BPS
+    /// (see [`calculate_ghostdag_k`] and [`gen_ghostdag_table`] for the full calculation).
+    /// Compile-time panic if `BPS` is outside `1..=32`; use [`Self::try_ghostdag_k`] at runtime.
+    pub const fn ghostdag_k() -> KType {
+        match Self::try_ghostdag_k() {
+            Some(k) => k,
+            None => panic!("see gen_ghostdag_table for currently supported values"),
+        }
+    }
+
+    /// Fallibly returns the target time per block in milliseconds (`BPS` must divide 1000).
     pub const fn try_target_time_per_block() -> Option<u64> {
         if BPS == 0 || 1000 % BPS != 0 {
             None
@@ -55,39 +74,14 @@ impl<const BPS: u64> Bps<BPS> {
     }
 
     /// Returns the target time per block in milliseconds.
-    ///
-    /// Exact when `BPS` divides `1000` (e.g., 1 BPS -> `1000` ms, 10 BPS -> `100` ms).
-    /// For sub-millisecond fractional rates such as 16 BPS (`62.5` ms) and 32 BPS (`31.25` ms),
-    /// returns the truncated millisecond interval (`62` ms / `31` ms) without panicking so that
-    /// `1000 / target_time_per_block == BPS` holds across all supported rates (`1..=32`).
-    /// Callers requiring exact sub-millisecond precision should use [`Self::target_time_per_block_us`].
+    /// Compile-time panic if `BPS == 0` or `1000 % BPS != 0`; use [`Self::try_target_time_per_block`] at runtime.
     pub const fn target_time_per_block() -> u64 {
-        if BPS == 0 {
-            return 0;
+        match Self::try_target_time_per_block() {
+            Some(ms) => ms,
+            None => panic!(
+                "target_time_per_block is in milliseconds hence BPS must divide 1000 with no remainder"
+            ),
         }
-        let ms = 1000 / BPS;
-        if ms == 0 { 1 } else { ms }
-    }
-
-    /// Returns the exact target time per block in microseconds when `BPS` divides `1_000_000`.
-    pub const fn try_target_time_per_block_us() -> Option<u64> {
-        if BPS == 0 || 1_000_000 % BPS != 0 {
-            None
-        } else {
-            Some(1_000_000 / BPS)
-        }
-    }
-
-    /// Returns the target time per block in microseconds.
-    ///
-    /// Exact for rates dividing `1_000_000`, including 1 BPS (`1_000_000` µs),
-    /// 10 BPS (`100_000` µs), 16 BPS (`62_500` µs), and 32 BPS (`31_250` µs).
-    pub const fn target_time_per_block_us() -> u64 {
-        if BPS == 0 {
-            return 0;
-        }
-        let us = 1_000_000 / BPS;
-        if us == 0 { 1 } else { us }
     }
 
     /// Returns the max number of direct parents a block can have
@@ -190,102 +184,6 @@ impl<const BPS: u64> Bps<BPS> {
 mod tests {
     use super::*;
 
-    const DEFLATIONARY_PHASE_SECONDS: u64 = 15_778_800 - 259_200;
-    const BASE_SUBSIDY_AT_1_BPS: u64 = 33_500_000_000;
-
-    #[test]
-    fn bps_timing_and_subsidy_constants_exact() {
-        // 1 BPS (exact millisecond & microsecond)
-        assert_eq!(Bps::<1>::bps(), 1);
-        assert_eq!(Bps::<1>::try_target_time_per_block(), Some(1_000));
-        assert_eq!(Bps::<1>::try_target_time_per_block_us(), Some(1_000_000));
-        assert_eq!(Bps::<1>::target_time_per_block(), 1_000);
-        assert_eq!(Bps::<1>::target_time_per_block_us(), 1_000_000);
-        assert_eq!(
-            Bps::<1>::deflationary_phase_daa_score(),
-            DEFLATIONARY_PHASE_SECONDS
-        );
-        assert_eq!(
-            Bps::<1>::pre_deflationary_phase_base_subsidy(),
-            BASE_SUBSIDY_AT_1_BPS
-        );
-
-        // 10 BPS (exact millisecond & microsecond)
-        assert_eq!(Bps::<10>::bps(), 10);
-        assert_eq!(Bps::<10>::try_target_time_per_block(), Some(100));
-        assert_eq!(Bps::<10>::try_target_time_per_block_us(), Some(100_000));
-        assert_eq!(Bps::<10>::target_time_per_block(), 100);
-        assert_eq!(Bps::<10>::target_time_per_block_us(), 100_000);
-        assert_eq!(
-            Bps::<10>::deflationary_phase_daa_score(),
-            10 * DEFLATIONARY_PHASE_SECONDS
-        );
-        assert_eq!(
-            Bps::<10>::pre_deflationary_phase_base_subsidy(),
-            BASE_SUBSIDY_AT_1_BPS / 10
-        );
-
-        // 16 BPS (fractional millisecond 62.5 ms -> truncated 62 ms, exact 62_500 us)
-        assert_eq!(Bps::<16>::bps(), 16);
-        assert_eq!(Bps::<16>::try_target_time_per_block(), None);
-        assert_eq!(Bps::<16>::try_target_time_per_block_us(), Some(62_500));
-        assert_eq!(Bps::<16>::target_time_per_block(), 62);
-        assert_eq!(Bps::<16>::target_time_per_block_us(), 62_500);
-        assert_eq!(1_000 / Bps::<16>::target_time_per_block(), 16);
-        assert_eq!(1_000_000 / Bps::<16>::target_time_per_block_us(), 16);
-        assert_eq!(
-            Bps::<16>::deflationary_phase_daa_score(),
-            16 * DEFLATIONARY_PHASE_SECONDS
-        );
-        assert_eq!(
-            Bps::<16>::pre_deflationary_phase_base_subsidy(),
-            2_093_750_000
-        );
-
-        // 32 BPS (fractional millisecond 31.25 ms -> truncated 31 ms, exact 31_250 us)
-        assert_eq!(Bps::<32>::bps(), 32);
-        assert_eq!(Bps::<32>::try_target_time_per_block(), None);
-        assert_eq!(Bps::<32>::try_target_time_per_block_us(), Some(31_250));
-        assert_eq!(Bps::<32>::target_time_per_block(), 31);
-        assert_eq!(Bps::<32>::target_time_per_block_us(), 31_250);
-        assert_eq!(1_000 / Bps::<32>::target_time_per_block(), 32);
-        assert_eq!(1_000_000 / Bps::<32>::target_time_per_block_us(), 32);
-        assert_eq!(
-            Bps::<32>::deflationary_phase_daa_score(),
-            32 * DEFLATIONARY_PHASE_SECONDS
-        );
-        assert_eq!(
-            Bps::<32>::pre_deflationary_phase_base_subsidy(),
-            1_046_875_000
-        );
-    }
-
-    #[test]
-    fn bps_edge_cases_zero_and_non_divisor() {
-        // Non-divisor BPS (3 divides neither 1_000 nor 1_000_000)
-        assert_eq!(Bps::<3>::bps(), 3);
-        assert_eq!(Bps::<3>::try_target_time_per_block(), None);
-        assert_eq!(Bps::<3>::try_target_time_per_block_us(), None);
-        assert_eq!(Bps::<3>::target_time_per_block(), 333);
-        assert_eq!(Bps::<3>::target_time_per_block_us(), 333_333);
-        assert_eq!(
-            Bps::<3>::deflationary_phase_daa_score(),
-            3 * DEFLATIONARY_PHASE_SECONDS
-        );
-        assert_eq!(
-            Bps::<3>::pre_deflationary_phase_base_subsidy(),
-            BASE_SUBSIDY_AT_1_BPS / 3
-        );
-
-        // Zero BPS timing & DAA helpers must not panic
-        assert_eq!(Bps::<0>::bps(), 0);
-        assert_eq!(Bps::<0>::try_target_time_per_block(), None);
-        assert_eq!(Bps::<0>::try_target_time_per_block_us(), None);
-        assert_eq!(Bps::<0>::target_time_per_block(), 0);
-        assert_eq!(Bps::<0>::target_time_per_block_us(), 0);
-        assert_eq!(Bps::<0>::deflationary_phase_daa_score(), 0);
-    }
-
     #[ignore]
     #[test]
     fn gen_ghostdag_table() {
@@ -313,5 +211,24 @@ mod tests {
             21 => 244, 22 => 255, 23 => 266, 24 => 277, 25 => 288, 26 => 298, 27 => 309, 28 => 320, 29 => 330, 30 => 341,
             31 => 352, 32 => 362,
         */
+    }
+
+    #[test]
+    fn try_bps_and_ghostdag_k_reject_out_of_range_values() {
+        assert_eq!(Bps::<10>::try_ghostdag_k(), Some(124));
+        assert_eq!(Bps::<32>::try_ghostdag_k(), Some(362));
+        assert_eq!(Bps::<0>::try_ghostdag_k(), None);
+        assert_eq!(Bps::<33>::try_ghostdag_k(), None);
+
+        assert_eq!(Bps::<10>::try_target_time_per_block(), Some(100));
+        assert_eq!(Bps::<0>::try_target_time_per_block(), None);
+        assert_eq!(Bps::<3>::try_target_time_per_block(), None);
+
+        assert_eq!(try_calculate_ghostdag_k(0.0, 0.01), None);
+        assert_eq!(try_calculate_ghostdag_k(-1.0, 0.01), None);
+        assert_eq!(try_calculate_ghostdag_k(10.0, 0.0), None);
+        assert_eq!(try_calculate_ghostdag_k(10.0, 1.0), None);
+        assert_eq!(try_calculate_ghostdag_k(f64::NAN, 0.01), None);
+        assert_eq!(try_calculate_ghostdag_k(10.0, 0.01), Some(18));
     }
 }

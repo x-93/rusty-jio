@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use jio_consensus_core::config::params::Params;
 use jio_consensus_core::network::{NetworkId, NetworkType};
 
 #[derive(Clone, Debug)]
@@ -19,16 +20,27 @@ pub struct Args {
     pub show_version: bool,
 }
 
+/// Returns the default wRPC (JSON) port for `rusty-jio` (unique `28xxx` range, +10000 offset from Kaspa).
+pub const fn default_wrpc_json_port(network_type: NetworkType) -> u16 {
+    match network_type {
+        NetworkType::Mainnet => 28110,
+        NetworkType::Testnet => 28210,
+        NetworkType::Simnet => 28510,
+        NetworkType::Devnet => 28610,
+    }
+}
+
 impl Default for Args {
     fn default() -> Self {
+        let network = NetworkId::MAINNET;
         Self {
-            network: NetworkId::new(NetworkType::Mainnet),
+            network,
             utxoindex: true,
             in_memory: false,
             appdir: PathBuf::from(".jiopad"),
-            rpc_listen: "127.0.0.1:17110".parse().unwrap(),
-            p2p_listen: "127.0.0.1:17111".parse().unwrap(),
-            grpc_listen: "127.0.0.1:17112".parse().unwrap(),
+            rpc_listen: SocketAddr::from(([127, 0, 0, 1], default_wrpc_json_port(network.network_type))),
+            p2p_listen: SocketAddr::from(([127, 0, 0, 1], network.default_p2p_port())),
+            grpc_listen: SocketAddr::from(([127, 0, 0, 1], network.default_rpc_port())),
             health_listen: None,
             connect_peers: Vec::new(),
             mine: false,
@@ -45,6 +57,20 @@ impl Args {
         S: AsRef<str>,
     {
         let mut args = Self::default();
+        let mut selected_network_flag: Option<&'static str> = None;
+        let mut netsuffix: Option<u32> = None;
+        let mut p2p_set = false;
+        let mut grpc_set = false;
+        let mut rpc_set = false;
+        let mut select_network = |flag: &'static str, network: NetworkId| -> Result<(), String> {
+            if let Some(prev) = selected_network_flag {
+                return Err(format!("conflicting network flags: {prev} and {flag}"));
+            }
+            selected_network_flag = Some(flag);
+            args.network = network;
+            Ok(())
+        };
+
         let mut it = iter.into_iter().skip(1);
         while let Some(arg) = it.next() {
             match arg.as_ref() {
@@ -54,9 +80,24 @@ impl Args {
                 "--no-utxoindex" => args.utxoindex = false,
                 "--in-memory" => args.in_memory = true,
                 "--mine" => args.mine = true,
-                "--devnet" => args.network = NetworkId::new(NetworkType::Devnet),
-                "--testnet" => args.network = NetworkId::new(NetworkType::Testnet),
-                "--simnet" => args.network = NetworkId::new(NetworkType::Simnet),
+                "--devnet" => select_network("--devnet", NetworkId::DEVNET)?,
+                "--testnet" => select_network("--testnet", NetworkId::TESTNET)?,
+                "--testnet-11" => select_network(
+                    "--testnet-11",
+                    NetworkId::with_suffix(NetworkType::Testnet, 11),
+                )?,
+                "--simnet" => select_network("--simnet", NetworkId::SIMNET)?,
+                "--netsuffix" => {
+                    if netsuffix.is_some() {
+                        return Err("duplicate --netsuffix flag".to_string());
+                    }
+                    let val = it.next().ok_or("missing value for --netsuffix")?;
+                    let parsed = val
+                        .as_ref()
+                        .parse::<u32>()
+                        .map_err(|e| format!("invalid --netsuffix value: {e}"))?;
+                    netsuffix = Some(parsed);
+                }
                 "--appdir" => {
                     let val = it.next().ok_or("missing value for --appdir")?;
                     args.appdir = PathBuf::from(val.as_ref());
@@ -67,6 +108,7 @@ impl Args {
                         .as_ref()
                         .parse()
                         .map_err(|e| format!("invalid --rpc-listen address: {e}"))?;
+                    rpc_set = true;
                 }
                 "--p2p-listen" | "--listen" => {
                     let val = it.next().ok_or("missing value for --p2p-listen")?;
@@ -74,6 +116,7 @@ impl Args {
                         .as_ref()
                         .parse()
                         .map_err(|e| format!("invalid --p2p-listen address: {e}"))?;
+                    p2p_set = true;
                 }
                 "--grpc-listen" => {
                     let val = it.next().ok_or("missing value for --grpc-listen")?;
@@ -81,6 +124,7 @@ impl Args {
                         .as_ref()
                         .parse()
                         .map_err(|e| format!("invalid --grpc-listen address: {e}"))?;
+                    grpc_set = true;
                 }
                 "--health-listen" => {
                     let val = it.next().ok_or("missing value for --health-listen")?;
@@ -101,7 +145,139 @@ impl Args {
                 other => return Err(format!("unknown argument: {other}")),
             }
         }
+
+        if let Some(suffix) = netsuffix {
+            match selected_network_flag {
+                Some("--testnet") => {
+                    args.network = NetworkId::with_suffix(NetworkType::Testnet, suffix);
+                }
+                Some("--testnet-11") => {
+                    return Err("conflicting network flags: --testnet-11 and --netsuffix".into());
+                }
+                _ => {
+                    return Err("--netsuffix requires --testnet".into());
+                }
+            }
+        }
+
+        Params::try_from_network_id(args.network).map_err(str::to_string)?;
+
+        if !p2p_set {
+            args.p2p_listen = SocketAddr::from(([127, 0, 0, 1], args.network.default_p2p_port()));
+        }
+        if !grpc_set {
+            args.grpc_listen = SocketAddr::from(([127, 0, 0, 1], args.network.default_rpc_port()));
+        }
+        if !rpc_set {
+            args.rpc_listen = SocketAddr::from((
+                [127, 0, 0, 1],
+                default_wrpc_json_port(args.network.network_type),
+            ));
+        }
+
         Ok(args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_flags_resolve_valid_consensus_params() {
+        for flag in [
+            &[][..],
+            &["--testnet"][..],
+            &["--testnet-11"][..],
+            &["--testnet", "--netsuffix", "10"][..],
+            &["--testnet", "--netsuffix", "11"][..],
+            &["--devnet"][..],
+            &["--simnet"][..],
+        ] {
+            let argv = std::iter::once("jiopad").chain(flag.iter().copied());
+            let args = Args::parse_from(argv).expect("args parse");
+            assert!(
+                Params::try_from_network_id(args.network).is_ok(),
+                "flag {flag:?} produced unsupported NetworkId {:?}",
+                args.network
+            );
+            let _ = Params::from(args.network);
+        }
+        let testnet = Args::parse_from(["jiopad", "--testnet"]).unwrap();
+        assert_eq!(testnet.network, NetworkId::TESTNET);
+        assert_eq!(Params::from(testnet.network).target_time_per_block, 1_000);
+    }
+
+    #[test]
+    fn testnet_11_and_netsuffix_select_10bps_params() {
+        let expected = NetworkId::with_suffix(NetworkType::Testnet, 11);
+
+        let via_flag = Args::parse_from(["jiopad", "--testnet-11"]).unwrap();
+        assert_eq!(via_flag.network, expected);
+        assert_eq!(Params::from(via_flag.network).target_time_per_block, 100);
+
+        let via_suffix = Args::parse_from(["jiopad", "--testnet", "--netsuffix", "11"]).unwrap();
+        assert_eq!(via_suffix.network, expected);
+        assert_eq!(Params::from(via_suffix.network).target_time_per_block, 100);
+    }
+
+    #[test]
+    fn conflicting_and_invalid_network_flags_are_rejected() {
+        let cases: &[&[&str]] = &[
+            &["jiopad", "--testnet", "--devnet"],
+            &["jiopad", "--testnet", "--testnet-11"],
+            &["jiopad", "--testnet-11", "--simnet"],
+            &["jiopad", "--testnet-11", "--netsuffix", "10"],
+            &["jiopad", "--devnet", "--netsuffix", "11"],
+            &["jiopad", "--netsuffix", "11"],
+            &["jiopad", "--testnet", "--netsuffix", "99"],
+            &["jiopad", "--testnet", "--netsuffix", "not-a-number"],
+        ];
+        for argv in cases {
+            assert!(
+                Args::parse_from(argv.iter().copied()).is_err(),
+                "expected error for {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_ports_match_rusty_jio_unique_ports_and_explicit_flags_override() {
+        let cases: &[(&[&str], u16, u16, u16)] = &[
+            (&["jiopad"], 26111, 26110, 28110),
+            (&["jiopad", "--testnet"], 26211, 26210, 28210),
+            (&["jiopad", "--testnet-11"], 26211, 26210, 28210),
+            (&["jiopad", "--simnet"], 26511, 26510, 28510),
+            (&["jiopad", "--devnet"], 26611, 26610, 28610),
+        ];
+        for &(argv, p2p, grpc, wrpc_json) in cases {
+            let args = Args::parse_from(argv.iter().copied()).unwrap();
+            assert_eq!(args.p2p_listen, SocketAddr::from(([127, 0, 0, 1], p2p)), "{argv:?}");
+            assert_eq!(args.grpc_listen, SocketAddr::from(([127, 0, 0, 1], grpc)), "{argv:?}");
+            assert_eq!(args.rpc_listen, SocketAddr::from(([127, 0, 0, 1], wrpc_json)), "{argv:?}");
+            assert_eq!(args.health_listen, None, "{argv:?}");
+        }
+
+        let overridden = Args::parse_from([
+            "jiopad",
+            "--testnet",
+            "--listen",
+            "0.0.0.0:29211",
+            "--grpc-listen",
+            "0.0.0.0:29210",
+            "--rpclisten",
+            "0.0.0.0:29810",
+            "--health-listen",
+            "0.0.0.0:27113",
+        ])
+        .unwrap();
+        assert_eq!(overridden.p2p_listen, SocketAddr::from(([0, 0, 0, 0], 29211)));
+        assert_eq!(overridden.grpc_listen, SocketAddr::from(([0, 0, 0, 0], 29210)));
+        assert_eq!(overridden.rpc_listen, SocketAddr::from(([0, 0, 0, 0], 29810)));
+        assert_eq!(
+            overridden.health_listen,
+            Some(SocketAddr::from(([0, 0, 0, 0], 27113)))
+        );
     }
 }
 

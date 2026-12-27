@@ -1,7 +1,5 @@
 //! Reachability ancestor/descendant query interface.
 
-use std::collections::{HashSet, VecDeque};
-
 use jio_database::db::KeyValueStore;
 use jio_database::errors::DbError;
 use jio_hashes::Hash;
@@ -11,7 +9,7 @@ use crate::processes::reachability::interval::Interval;
 
 /// Checks if `ancestor` contains `descendant` by interval containment.
 pub const fn is_dag_ancestor(ancestor: Interval, descendant: Interval) -> bool {
-    ancestor.start <= descendant.start && descendant.end <= ancestor.end
+    ancestor.contains(descendant)
 }
 
 /// Stateful reachability query helper backed by [`DbReachabilityStore`].
@@ -28,48 +26,78 @@ impl<'a, S: KeyValueStore> ReachabilityInquirer<'a, S> {
 
     /// Returns `true` if `ancestor` is a selected-parent chain ancestor of `descendant` in $O(1)$.
     pub fn is_chain_ancestor_of(&self, ancestor: Hash, descendant: Hash) -> Result<bool, DbError> {
-        let Some(anc_data) = self.store.get(ancestor)? else {
+        let Some(anc_data) = self.store.get_data(ancestor)? else {
             return Ok(false);
         };
-        let Some(desc_data) = self.store.get(descendant)? else {
+        let Some(desc_data) = self.store.get_data(descendant)? else {
             return Ok(false);
         };
         Ok(anc_data.interval.contains(desc_data.interval))
     }
 
     /// Returns `true` if `ancestor` is a full BlockDAG ancestor of `descendant`
-    /// (via selected-parent tree containment or future covering set edges).
+    /// in $O(\log |\text{fcs}|)$ via chain-interval containment and binary search
+    /// over `ancestor`'s sorted, dominance-compacted `future_covering_set`.
     pub fn is_dag_ancestor_of(&self, ancestor: Hash, descendant: Hash) -> Result<bool, DbError> {
         if ancestor == descendant {
             return self.store.has(ancestor);
         }
-        if self.is_chain_ancestor_of(ancestor, descendant)? {
-            return Ok(true);
-        }
 
-        let Some(desc_data) = self.store.get(descendant)? else {
+        let Some(anc_data) = self.store.get_data(ancestor)? else {
+            return Ok(false);
+        };
+        let Some(desc_data) = self.store.get_data(descendant)? else {
             return Ok(false);
         };
         let desc_interval = desc_data.interval;
+        if desc_interval.is_empty() {
+            return Ok(false);
+        }
+        if anc_data.interval.contains(desc_interval) {
+            return Ok(true);
+        }
 
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        visited.insert(ancestor);
-        queue.push_back(ancestor);
+        self.future_covering_set_contains(&anc_data.future_covering_set, desc_interval)
+    }
 
-        while let Some(node) = queue.pop_front() {
-            let Some(node_data) = self.store.get(node)? else {
-                continue;
+    /// Returns `true` if any interval in the sorted, disjoint `fcs` contains `target`.
+    ///
+    /// Runs in $O(\log |\text{fcs}|)$ time using binary search on `interval.start`.
+    pub(crate) fn future_covering_set_contains(
+        &self,
+        fcs: &[Hash],
+        target: Interval,
+    ) -> Result<bool, DbError> {
+        if fcs.is_empty() || target.is_empty() {
+            return Ok(false);
+        }
+
+        let target_start = target.start;
+        let mut lo = 0_usize;
+        let mut hi = fcs.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let Some(&fc_hash) = fcs.get(mid) else {
+                return Ok(false);
             };
-            if node_data.interval.contains(desc_interval) {
-                return Ok(true);
-            }
-            for &fc in &node_data.future_covering_set {
-                if visited.insert(fc) {
-                    queue.push_back(fc);
-                }
+            let fc_data = self.store.get_data(fc_hash)?.ok_or(DbError::KeyNotFound)?;
+            if fc_data.interval.start <= target_start {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
-        Ok(false)
+
+        if lo == 0 {
+            return Ok(false);
+        }
+        let Some(&candidate) = fcs.get(lo - 1) else {
+            return Ok(false);
+        };
+        let cand_data = self
+            .store
+            .get_data(candidate)?
+            .ok_or(DbError::KeyNotFound)?;
+        Ok(cand_data.interval.contains(target))
     }
 }

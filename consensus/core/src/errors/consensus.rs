@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use jio_hashes::Hash;
+
 use crate::errors::block::BlockError;
 use crate::errors::coinbase::CoinbaseError;
 use crate::errors::config::ConfigError;
@@ -20,10 +22,23 @@ pub enum ConsensusCoreError {
     UnsupportedVersion(u16),
     /// Non-genesis block header has no parent hashes.
     MissingParents,
+    /// One or more referenced parent blocks are unknown.
+    MissingParent(Hash),
     /// Block header timestamp is zero.
     ZeroTimestamp,
+    /// Block header timestamp is not strictly greater than its parents' past median time.
+    TimeTooOld {
+        /// Timestamp carried by the header (ms).
+        timestamp: u64,
+        /// Past median time derived from the block's parents (ms).
+        past_median_time: u64,
+    },
     /// Cached header hash does not match the canonical hash of its fields.
     InvalidHeaderHash,
+    /// Block proof-of-work failed verification against header target bits.
+    InvalidPow,
+    /// Block is already recorded in the consensus store.
+    DuplicateBlock(Hash),
     /// Block body or structural rule error.
     Block(BlockError),
     /// Transaction validation error.
@@ -44,6 +59,14 @@ pub enum ConsensusCoreError {
     Utxo(UtxoError),
     /// Post-quantum QuHash commitment error.
     QuHash(QuHashError),
+    /// Underlying consensus database error.
+    Database(String),
+    /// Proof-of-work initialization or parameter decoding error.
+    Pow(String),
+    /// Virtual processor / mergeset resolution error.
+    Virtual(String),
+    /// Contextual transaction validation error.
+    TxValidation(String),
 }
 
 impl fmt::Display for ConsensusCoreError {
@@ -53,10 +76,20 @@ impl fmt::Display for ConsensusCoreError {
             Self::MissingParents => {
                 f.write_str("non-genesis block must reference at least one parent")
             }
+            Self::MissingParent(hash) => write!(f, "missing parent block: {hash}"),
             Self::ZeroTimestamp => f.write_str("block timestamp must be non-zero"),
+            Self::TimeTooOld {
+                timestamp,
+                past_median_time,
+            } => write!(
+                f,
+                "block timestamp {timestamp} must be greater than past median time {past_median_time}"
+            ),
             Self::InvalidHeaderHash => {
                 f.write_str("header cached hash does not match computed header hash")
             }
+            Self::InvalidPow => f.write_str("block proof-of-work failed target check"),
+            Self::DuplicateBlock(hash) => write!(f, "duplicate block: {hash}"),
             Self::Block(err) => write!(f, "block rule error: {err}"),
             Self::Tx(err) => write!(f, "transaction rule error: {err}"),
             Self::Coinbase(err) => write!(f, "coinbase rule error: {err}"),
@@ -67,6 +100,10 @@ impl fmt::Display for ConsensusCoreError {
             Self::Traversal(err) => write!(f, "DAG traversal error: {err}"),
             Self::Utxo(err) => write!(f, "UTXO error: {err}"),
             Self::QuHash(err) => write!(f, "QuHash commitment error: {err}"),
+            Self::Database(msg) => write!(f, "database error: {msg}"),
+            Self::Pow(msg) => write!(f, "PoW error: {msg}"),
+            Self::Virtual(msg) => write!(f, "virtual processor error: {msg}"),
+            Self::TxValidation(msg) => write!(f, "transaction validation error: {msg}"),
         }
     }
 }
@@ -86,8 +123,16 @@ impl std::error::Error for ConsensusCoreError {
             Self::QuHash(e) => Some(e),
             Self::UnsupportedVersion(_)
             | Self::MissingParents
+            | Self::MissingParent(_)
             | Self::ZeroTimestamp
-            | Self::InvalidHeaderHash => None,
+            | Self::TimeTooOld { .. }
+            | Self::InvalidHeaderHash
+            | Self::InvalidPow
+            | Self::DuplicateBlock(_)
+            | Self::Database(_)
+            | Self::Pow(_)
+            | Self::Virtual(_)
+            | Self::TxValidation(_) => None,
         }
     }
 }

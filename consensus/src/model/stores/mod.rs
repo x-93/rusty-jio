@@ -23,7 +23,15 @@ pub mod utxo_set;
 pub mod virtual_state;
 
 use borsh::{BorshDeserialize, BorshSerialize};
+use jio_consensus_core::utxo::utxo_diff::UtxoDiff;
+use jio_database::db::{KeyValueStore, WriteBatch};
 use jio_database::errors::DbError;
+use jio_hashes::Hash;
+
+use crate::model::stores::utxo_diffs::DbUtxoDiffsStore;
+use crate::model::stores::utxo_multisets::DbUtxoMultisetsStore;
+use crate::model::stores::utxo_set::DbUtxoSetStore;
+use crate::model::stores::virtual_state::{DbVirtualStateStore, VirtualState};
 
 /// Serializes `value` with Borsh, mapping encoding errors into [`DbError::Backend`].
 pub(crate) fn encode_borsh<T: BorshSerialize>(value: &T) -> Result<Vec<u8>, DbError> {
@@ -33,4 +41,258 @@ pub(crate) fn encode_borsh<T: BorshSerialize>(value: &T) -> Result<Vec<u8>, DbEr
 /// Deserializes `bytes` with Borsh, mapping decoding errors into [`DbError::Backend`].
 pub(crate) fn decode_borsh<T: BorshDeserialize>(bytes: &[u8]) -> Result<T, DbError> {
     T::try_from_slice(bytes).map_err(|err| DbError::Backend(err.to_string()))
+}
+
+/// Arguments for atomically committing a virtual BlockDAG transition across all 4 virtual stores.
+#[derive(Debug)]
+pub struct VirtualTransition<'a> {
+    /// Net UTXO diff applied to `utxo_set`.
+    pub net_virtual_diff: &'a UtxoDiff,
+    /// Key in `utxo_diffs` storing the virtual mergeset tail diff (e.g. `Hash::ZERO`).
+    pub tail_diff_key: Hash,
+    /// Updated tail diff to persist at `tail_diff_key`, or `None` to delete it.
+    pub tail_diff: Option<&'a UtxoDiff>,
+    /// Block hash receiving `utxo_commitment` in `utxo_commitments` (new virtual selected parent).
+    pub commitment_block: Hash,
+    /// Updated UTXO set commitment digest stored at `commitment_block`.
+    pub utxo_commitment: Hash,
+    /// Final persisted [`VirtualState`].
+    pub next_virtual_state: &'a VirtualState,
+}
+
+/// Atomically commits a virtual transition across `utxo_set`, `utxo_diffs`,
+/// `utxo_commitments`, and `virtual_state` in a **single** [`WriteBatch`].
+///
+/// Global lock ordering is strictly:
+/// `utxo_diffs.cache` → `utxo_commitments.cache` → `virtual_state.cache` → `store` (`wal` → `entries`).
+///
+/// All serialization completes **before** acquiring any cache lock. All three cache write locks
+/// remain held across `store.write_batch(batch)` and the subsequent in-memory updates so
+/// concurrent readers never observe torn state, and caches are updated **only after**
+/// `write_batch` returns `Ok(())`.
+pub fn commit_virtual_transition<S: KeyValueStore>(
+    store: &S,
+    utxo_set: &DbUtxoSetStore<S>,
+    utxo_diffs: &DbUtxoDiffsStore<S>,
+    utxo_commitments: &DbUtxoMultisetsStore<S>,
+    virtual_state: &DbVirtualStateStore<S>,
+    transition: &VirtualTransition<'_>,
+) -> Result<(), DbError> {
+    let est_ops = transition
+        .net_virtual_diff
+        .remove
+        .len()
+        .saturating_add(transition.net_virtual_diff.add.len())
+        .saturating_add(3);
+    let mut batch = WriteBatch::with_capacity(est_ops);
+    utxo_set.stage_diff(&mut batch, transition.net_virtual_diff)?;
+    let staged_tail_diff = match transition.tail_diff {
+        Some(diff) => Some(utxo_diffs.stage_insert(&mut batch, transition.tail_diff_key, diff)?),
+        None => {
+            utxo_diffs.stage_delete(&mut batch, transition.tail_diff_key);
+            None
+        }
+    };
+    utxo_commitments.stage_insert(
+        &mut batch,
+        transition.commitment_block,
+        transition.utxo_commitment,
+    )?;
+    virtual_state.stage_set(&mut batch, transition.next_virtual_state)?;
+
+    let mut diffs_guard = utxo_diffs.cache_write_lock()?;
+    let mut commitments_guard = utxo_commitments.cache_write_lock()?;
+    let mut vs_guard = virtual_state.cache_write_lock()?;
+
+    store.write_batch(batch)?;
+
+    match staged_tail_diff {
+        Some(arc_diff) => diffs_guard.insert(transition.tail_diff_key, arc_diff),
+        None => diffs_guard.remove(&transition.tail_diff_key),
+    }
+    commitments_guard.insert(transition.commitment_block, transition.utxo_commitment);
+    *vs_guard = Some(transition.next_virtual_state.clone());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use jio_consensus_core::tx::{ScriptPublicKey, TransactionOutpoint, UtxoEntry};
+    use jio_consensus_core::utxo::utxo_view::UtxoView;
+    use jio_database::cache::CachePolicy;
+    use jio_database::db::{DbEntries, MemoryStore};
+
+    struct FaultableCountingStore {
+        inner: MemoryStore,
+        fail_batches: AtomicBool,
+        put_calls: AtomicUsize,
+        delete_calls: AtomicUsize,
+        batch_calls: AtomicUsize,
+    }
+
+    impl FaultableCountingStore {
+        fn new() -> Self {
+            Self {
+                inner: MemoryStore::new(),
+                fail_batches: AtomicBool::new(false),
+                put_calls: AtomicUsize::new(0),
+                delete_calls: AtomicUsize::new(0),
+                batch_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl KeyValueStore for FaultableCountingStore {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
+            self.inner.get(key)
+        }
+
+        fn put(&self, key: &[u8], value: &[u8]) -> Result<(), DbError> {
+            self.put_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.put(key, value)
+        }
+
+        fn delete(&self, key: &[u8]) -> Result<(), DbError> {
+            self.delete_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.delete(key)
+        }
+
+        fn contains(&self, key: &[u8]) -> Result<bool, DbError> {
+            self.inner.contains(key)
+        }
+
+        fn write_batch(&self, batch: WriteBatch) -> Result<(), DbError> {
+            self.batch_calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail_batches.load(Ordering::Relaxed) {
+                return Err(DbError::Backend("injected batch failure".to_string()));
+            }
+            self.inner.write_batch(batch)
+        }
+
+        fn prefix_scan(&self, prefix: &[u8]) -> Result<DbEntries, DbError> {
+            self.inner.prefix_scan(prefix)
+        }
+    }
+
+    #[test]
+    fn commit_virtual_transition_single_batch_and_rollback_safe_caches() {
+        let backing = Arc::new(FaultableCountingStore::new());
+        let utxo_set = DbUtxoSetStore::new(Arc::clone(&backing));
+        let utxo_diffs = DbUtxoDiffsStore::new(Arc::clone(&backing), CachePolicy { max_items: 8 });
+        let utxo_commitments =
+            DbUtxoMultisetsStore::new(Arc::clone(&backing), CachePolicy { max_items: 8 });
+        let virtual_state = DbVirtualStateStore::new(Arc::clone(&backing));
+
+        let op1 = TransactionOutpoint::new(Hash::from_u64_word(1), 0);
+        let op2 = TransactionOutpoint::new(Hash::from_u64_word(2), 0);
+        let entry = |amt| UtxoEntry::new(amt, ScriptPublicKey::new(0, vec![1, 2]), 10, false);
+
+        let vsp1 = Hash::from_u64_word(10);
+        let c1 = Hash::from_u64_word(100);
+        let mut net1 = UtxoDiff::default();
+        net1.add.insert(op1, entry(50));
+        let mut tail1 = UtxoDiff::default();
+        tail1.add.insert(op1, entry(50));
+        let vs1 = VirtualState {
+            parents: vec![vsp1],
+            daa_score: 1,
+            bits: 0x1d00_ffff,
+            past_median_time: 1000,
+            utxo_commitment: c1,
+            ..VirtualState::default()
+        };
+
+        // 1. All 4 stores commit in exactly 1 write_batch call and 0 put/delete calls.
+        commit_virtual_transition(
+            backing.as_ref(),
+            &utxo_set,
+            &utxo_diffs,
+            &utxo_commitments,
+            &virtual_state,
+            &VirtualTransition {
+                net_virtual_diff: &net1,
+                tail_diff_key: Hash::ZERO,
+                tail_diff: Some(&tail1),
+                commitment_block: vsp1,
+                utxo_commitment: c1,
+                next_virtual_state: &vs1,
+            },
+        )
+        .unwrap();
+        assert_eq!(backing.batch_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(backing.put_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(backing.delete_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(utxo_set.get(&op1), Some(entry(50)));
+        assert_eq!(utxo_diffs.get(Hash::ZERO).unwrap(), Some(tail1.clone()));
+        assert_eq!(utxo_commitments.get(vsp1).unwrap(), Some(c1));
+        assert_eq!(virtual_state.get().unwrap(), Some(vs1.clone()));
+
+        // 2. Failing write_batch must leave ALL in-memory caches and disk state untouched.
+        backing.fail_batches.store(true, Ordering::Relaxed);
+        let vsp2 = Hash::from_u64_word(20);
+        let c2 = Hash::from_u64_word(200);
+        let mut net2 = UtxoDiff::default();
+        net2.remove.insert(op1, entry(50));
+        net2.add.insert(op2, entry(75));
+        let vs2 = VirtualState {
+            parents: vec![vsp2],
+            daa_score: 2,
+            utxo_commitment: c2,
+            ..vs1.clone()
+        };
+
+        assert!(
+            commit_virtual_transition(
+                backing.as_ref(),
+                &utxo_set,
+                &utxo_diffs,
+                &utxo_commitments,
+                &virtual_state,
+                &VirtualTransition {
+                    net_virtual_diff: &net2,
+                    tail_diff_key: Hash::ZERO,
+                    tail_diff: None,
+                    commitment_block: vsp2,
+                    utxo_commitment: c2,
+                    next_virtual_state: &vs2,
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(utxo_set.get(&op1), Some(entry(50)));
+        assert_eq!(utxo_set.get(&op2), None);
+        assert_eq!(utxo_diffs.get(Hash::ZERO).unwrap(), Some(tail1));
+        assert_eq!(utxo_commitments.get(vsp1).unwrap(), Some(c1));
+        assert_eq!(utxo_commitments.get(vsp2).unwrap(), None);
+        assert_eq!(virtual_state.get().unwrap(), Some(vs1));
+
+        // 3. Re-enabling writes commits tail_diff deletion + new state atomically in 1 batch.
+        backing.fail_batches.store(false, Ordering::Relaxed);
+        commit_virtual_transition(
+            backing.as_ref(),
+            &utxo_set,
+            &utxo_diffs,
+            &utxo_commitments,
+            &virtual_state,
+            &VirtualTransition {
+                net_virtual_diff: &net2,
+                tail_diff_key: Hash::ZERO,
+                tail_diff: None,
+                commitment_block: vsp2,
+                utxo_commitment: c2,
+                next_virtual_state: &vs2,
+            },
+        )
+        .unwrap();
+        assert_eq!(backing.batch_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(utxo_set.get(&op1), None);
+        assert_eq!(utxo_set.get(&op2), Some(entry(75)));
+        assert_eq!(utxo_diffs.get(Hash::ZERO).unwrap(), None);
+        assert_eq!(utxo_commitments.get(vsp2).unwrap(), Some(c2));
+        assert_eq!(virtual_state.get().unwrap(), Some(vs2));
+    }
 }

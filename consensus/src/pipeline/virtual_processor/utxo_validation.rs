@@ -39,11 +39,32 @@ pub fn resolve_mergeset_utxos<V: UtxoView + ?Sized>(
     past_median_time_ms: u64,
     coinbase_maturity: u64,
 ) -> Result<MergesetResolution, VirtualProcessorError> {
+    let with_scores: Vec<(Hash, &[Transaction], u64)> = mergeset_blocks
+        .iter()
+        .map(|&(hash, txs)| (hash, txs, block_daa_score))
+        .collect();
+    resolve_mergeset_utxos_with_block_scores(
+        base_view,
+        &with_scores,
+        past_median_time_ms,
+        coinbase_maturity,
+    )
+}
+
+/// Resolves all transactions in `mergeset_blocks` (ordered topologically by GHOSTDAG),
+/// tagging each block's created UTXOs with that block's own `daa_score` so diff cancellation
+/// and `QuHash` digests remain identical across virtual-tail promotion and reorgs.
+pub fn resolve_mergeset_utxos_with_block_scores<V: UtxoView + ?Sized>(
+    base_view: &V,
+    mergeset_blocks: &[(Hash, &[Transaction], u64)],
+    past_median_time_ms: u64,
+    coinbase_maturity: u64,
+) -> Result<MergesetResolution, VirtualProcessorError> {
     let mut accumulated_diff = UtxoDiff::default();
     let mut mergeset_acceptance = Vec::with_capacity(mergeset_blocks.len());
     let mut total_fees = 0_u64;
 
-    for &(block_hash, txs) in mergeset_blocks {
+    for &(block_hash, txs, block_daa_score) in mergeset_blocks {
         let mut accepted = Vec::new();
         for tx in txs {
             if tx.is_coinbase() {

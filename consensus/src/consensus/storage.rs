@@ -9,6 +9,8 @@ use crate::model::stores::acceptance_data::DbAcceptanceDataStore;
 use crate::model::stores::block_transactions::DbBlockTransactionsStore;
 use crate::model::stores::ghostdag::DbGhostdagStore;
 use crate::model::stores::headers::DbHeadersStore;
+use crate::model::stores::past_pruning_points::DbPastPruningPointsStore;
+use crate::model::stores::pruning::DbPruningStore;
 use crate::model::stores::pruning_utxoset::DbPruningUtxosetStore;
 use crate::model::stores::reachability::DbReachabilityStore;
 use crate::model::stores::relations::DbRelationsStore;
@@ -35,6 +37,8 @@ pub struct ConsensusStorage<S: KeyValueStore> {
     pub utxo_commitments: Arc<DbUtxoMultisetsStore<S>>,
     pub utxo_set: Arc<DbUtxoSetStore<S>>,
     pub virtual_state: Arc<DbVirtualStateStore<S>>,
+    pub pruning: Arc<DbPruningStore<S>>,
+    pub past_pruning_points: Arc<DbPastPruningPointsStore<S>>,
     pub pruning_utxoset: Arc<DbPruningUtxosetStore<S>>,
 }
 
@@ -66,6 +70,11 @@ impl<S: KeyValueStore> ConsensusStorage<S> {
             )),
             utxo_set: Arc::new(DbUtxoSetStore::new(Arc::clone(&store))),
             virtual_state: Arc::new(DbVirtualStateStore::new(Arc::clone(&store))),
+            pruning: Arc::new(DbPruningStore::new(Arc::clone(&store))),
+            past_pruning_points: Arc::new(DbPastPruningPointsStore::new(
+                Arc::clone(&store),
+                cache.headers,
+            )),
             pruning_utxoset: Arc::new(DbPruningUtxosetStore::new(Arc::clone(&store))),
             store,
         }

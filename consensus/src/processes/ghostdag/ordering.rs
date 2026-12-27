@@ -1,17 +1,14 @@
 use std::cmp::Ordering;
 
 use jio_consensus_core::BlueWorkType;
+use jio_database::errors::DbError;
 use jio_hashes::Hash;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    errors::ConsensusError,
-    model::{
-        services::reachability::ReachabilityService,
-        stores::{
-            ghostdag::GhostdagStoreReader, headers::HeaderStoreReader,
-            relations::RelationsStoreReader,
-        },
+use crate::model::{
+    services::reachability::ReachabilityService,
+    stores::{
+        ghostdag::GhostdagStoreReader, headers::HeaderStoreReader, relations::RelationsStoreReader,
     },
 };
 
@@ -52,16 +49,13 @@ impl Ord for SortableBlock {
 impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V: HeaderStoreReader>
     GhostdagManager<T, S, U, V>
 {
-    pub fn sort_blocks(
-        &self,
-        blocks: impl IntoIterator<Item = Hash>,
-    ) -> Result<Vec<Hash>, ConsensusError> {
-        let mut keyed: Vec<SortableBlock> = Vec::new();
+    pub fn sort_blocks(&self, blocks: impl IntoIterator<Item = Hash>) -> Result<Vec<Hash>, DbError> {
+        let mut sortable: Vec<SortableBlock> = Vec::new();
         for hash in blocks {
             let blue_work = self.ghostdag_store.get_blue_work(hash)?;
-            keyed.push(SortableBlock { hash, blue_work });
+            sortable.push(SortableBlock { hash, blue_work });
         }
-        keyed.sort_unstable();
-        Ok(keyed.into_iter().map(|b| b.hash).collect())
+        sortable.sort_unstable();
+        Ok(sortable.into_iter().map(|b| b.hash).collect())
     }
 }

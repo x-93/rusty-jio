@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 
-use crate::common::{P2pError, ProtocolVersion};
-use crate::core::{P2pMessage, VersionMessage, read_frame, write_frame};
+use crate::common::{MAX_HANDSHAKE_FRAME_BYTES, P2pError, ProtocolVersion};
+use crate::core::{P2pMessage, VersionMessage, read_frame_with_limit, write_frame};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HandshakeOutcome {
@@ -15,7 +15,7 @@ pub fn perform_initiator_handshake<S: Read + Write>(
     local: &VersionMessage,
 ) -> Result<HandshakeOutcome, P2pError> {
     write_frame(stream, &P2pMessage::Version(local.clone()))?;
-    let peer_version = match read_frame(stream)? {
+    let peer_version = match read_frame_with_limit(stream, MAX_HANDSHAKE_FRAME_BYTES)? {
         P2pMessage::Version(v) => v,
         _ => {
             return Err(P2pError::UnexpectedMessage {
@@ -30,7 +30,7 @@ pub fn perform_initiator_handshake<S: Read + Write>(
         });
     }
     write_frame(stream, &P2pMessage::Verack)?;
-    match read_frame(stream)? {
+    match read_frame_with_limit(stream, MAX_HANDSHAKE_FRAME_BYTES)? {
         P2pMessage::Verack => {}
         _ => {
             return Err(P2pError::UnexpectedMessage {
@@ -50,7 +50,7 @@ pub fn perform_responder_handshake<S: Read + Write>(
     stream: &mut S,
     local: &VersionMessage,
 ) -> Result<HandshakeOutcome, P2pError> {
-    let peer_version = match read_frame(stream)? {
+    let peer_version = match read_frame_with_limit(stream, MAX_HANDSHAKE_FRAME_BYTES)? {
         P2pMessage::Version(v) => v,
         _ => {
             return Err(P2pError::UnexpectedMessage {
@@ -65,7 +65,7 @@ pub fn perform_responder_handshake<S: Read + Write>(
         });
     }
     write_frame(stream, &P2pMessage::Version(local.clone()))?;
-    match read_frame(stream)? {
+    match read_frame_with_limit(stream, MAX_HANDSHAKE_FRAME_BYTES)? {
         P2pMessage::Verack => {}
         _ => {
             return Err(P2pError::UnexpectedMessage {

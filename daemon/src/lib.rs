@@ -2,18 +2,70 @@
 
 pub mod cpu_miner;
 
+use std::collections::{HashSet, VecDeque};
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 const P2P_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const P2P_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const P2P_PING_INTERVAL: Duration = Duration::from_secs(10);
+const P2P_SYNC_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const P2P_SYNC_WINDOW: usize = 32;
+
+fn log_p2p(msg: &str) {
+    let ms = unix_now();
+    println!("{}.{:03} [INFO] {msg}", ms / 1_000, ms % 1_000);
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+}
+
+/// Writes outbound frames for one peer, forwarding both direct replies and hub broadcasts,
+/// and sends periodic `Ping` frames so idle connections outlive the read timeout.
+fn peer_writer_loop(mut stream: TcpStream, rx: jio_utils::channel::Receiver<HubFrame>) {
+    let mut last_sent = Instant::now();
+    let mut nonce = 1u64;
+    loop {
+        match rx.try_recv() {
+            Ok(HubFrame::Encoded(bytes)) => {
+                if stream.write_all(&bytes).is_err() || stream.flush().is_err() {
+                    break;
+                }
+                last_sent = Instant::now();
+            }
+            Ok(HubFrame::Message(msg)) => {
+                if write_frame(&mut stream, &msg).is_err() {
+                    break;
+                }
+                last_sent = Instant::now();
+            }
+            Err(jio_utils::channel::ChannelError::Empty) => {
+                if last_sent.elapsed() >= P2P_PING_INTERVAL {
+                    if write_frame(&mut stream, &P2pMessage::Ping { nonce }).is_err() {
+                        break;
+                    }
+                    nonce = nonce.wrapping_add(1);
+                    last_sent = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+fn send_peer_msg(tx: &jio_utils::channel::Sender<HubFrame>, msg: P2pMessage) -> bool {
+    tx.send(HubFrame::Message(Box::new(msg))).is_ok()
+}
 
 use jio_addressmanager::AddressManager;
 use jio_connectionmanager::{ConnectionConfig, ConnectionManager};
 use jio_consensus::consensus::ConsensusEngine;
 use jio_consensus_core::config::params::Params;
+use jio_consensus_core::header::Header;
 use jio_consensus_core::network::NetworkId;
 use jio_consensusmanager::ConsensusManager;
 use jio_core::time::unix_now;
@@ -23,10 +75,12 @@ use jio_index_processor::IndexProcessor;
 use jio_mining::mempool::Mempool;
 use jio_notify::notifier::NotificationHub;
 use jio_p2p::common::ProtocolVersion;
-use jio_p2p::core::hub::Hub;
+use jio_p2p::core::hub::{Hub, HubFrame};
 use jio_p2p::core::peer::Peer;
-use jio_p2p::core::{VersionMessage, read_frame, write_frame};
-use jio_p2p::handshake::{perform_initiator_handshake, perform_responder_handshake};
+use jio_p2p::core::{P2pMessage, VersionMessage, read_frame, write_frame};
+use jio_p2p::handshake::{
+    HandshakeOutcome, perform_initiator_handshake, perform_responder_handshake,
+};
 use jio_perf_monitor::PerfCounters;
 use jio_protocol_flows::flow_context::FlowContext;
 use jio_protocol_flows::flow_trait::Flow;
@@ -111,7 +165,7 @@ impl JiopadNode<DiskStore> {
     }
 }
 
-impl<S: KeyValueStore> JiopadNode<S> {
+impl<S: KeyValueStore + 'static> JiopadNode<S> {
     pub fn with_stores(
         config: NodeConfig,
         consensus_store: S,
@@ -192,7 +246,7 @@ impl<S: KeyValueStore> JiopadNode<S> {
         stream: &mut TcpStream,
         peer_addr: SocketAddr,
         is_outbound: bool,
-        outcome: jio_p2p::handshake::HandshakeOutcome,
+        outcome: HandshakeOutcome,
     ) -> Result<(), DaemonError> {
         struct PeerGuard<'a, S: KeyValueStore> {
             node: &'a JiopadNode<S>,
@@ -216,7 +270,11 @@ impl<S: KeyValueStore> JiopadNode<S> {
             is_outbound,
             outcome.peer_version.services,
         );
-        self.hub.register_peer(peer)?;
+        let (tx, rx) = self.hub.register_peer_frames(peer)?;
+        let write_stream = stream.try_clone()?;
+        let writer = thread::Builder::new()
+            .name(format!("p2p-writer-{peer_addr}"))
+            .spawn(move || peer_writer_loop(write_stream, rx))?;
         let mut guard = PeerGuard {
             node: self,
             addr: peer_addr,
@@ -229,19 +287,188 @@ impl<S: KeyValueStore> JiopadNode<S> {
             outcome.negotiated_version as u32,
         )?;
         guard.registered_conn = true;
+        log_p2p(&format!(
+            "P2P peer {peer_addr} connected (outbound={is_outbound}, protocol={:?})",
+            outcome.negotiated_version
+        ));
 
         let router = V6FlowRouter::new(Arc::clone(&self.flow_context), peer_addr);
-        'peer: while let Ok(msg) = read_frame(stream) {
-            let Ok(replies) = router.handle_message(msg) else {
-                break;
-            };
-            for reply in replies {
-                if write_frame(stream, &reply).is_err() {
+
+        let local_tip = |node: &Self| -> Hash {
+            node.consensus_manager
+                .get_tips()
+                .ok()
+                .and_then(|tips| tips.into_iter().next())
+                .unwrap_or_else(|| node.consensus_manager.params().genesis.hash)
+        };
+
+        let mut pending_headers: VecDeque<Header> = VecDeque::new();
+        let mut pending_hashes: HashSet<Hash> = HashSet::new();
+        let mut downloading = false;
+        let mut in_flight: usize = 0;
+        let mut downloaded_in_pass: u64 = 0;
+        let mut last_poll = Instant::now() - P2P_SYNC_POLL_INTERVAL;
+
+        'peer: loop {
+            if !downloading
+                && pending_headers.is_empty()
+                && last_poll.elapsed() >= P2P_SYNC_POLL_INTERVAL
+            {
+                last_poll = Instant::now();
+                let tip = local_tip(self);
+                if !send_peer_msg(
+                    &tx,
+                    P2pMessage::RequestHeaders {
+                        low_hash: tip,
+                        high_hash: Hash::ZERO,
+                    },
+                ) {
                     break 'peer;
                 }
             }
+
+            let msg = match read_frame(stream) {
+                Ok(msg) => msg,
+                Err(_) => break 'peer,
+            };
+
+            // While an ordered block download is in progress, suppress live relay
+            // announcements; the post-download header poll will catch any new blocks.
+            if (downloading || !pending_headers.is_empty())
+                && matches!(msg, P2pMessage::InvRelayBlock { .. })
+            {
+                continue 'peer;
+            }
+
+            let msg = match msg {
+                P2pMessage::Headers(headers) => {
+                    if router
+                        .handle_message(P2pMessage::Headers(headers.clone()))
+                        .is_err()
+                    {
+                        break 'peer;
+                    }
+                    let mut new_headers = Vec::new();
+                    for header in headers {
+                        if self
+                            .consensus_manager
+                            .has_block(&header.hash)
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        if pending_hashes.insert(header.hash) {
+                            new_headers.push(header);
+                        }
+                    }
+                    let had_new_headers = !new_headers.is_empty();
+                    for header in new_headers.into_iter().rev() {
+                        pending_headers.push_front(header);
+                    }
+                    if !downloading && !pending_headers.is_empty() {
+                        let oldest_parent = pending_headers
+                            .front()
+                            .and_then(|h| h.direct_parents().first().copied());
+                        let connected = match oldest_parent {
+                            Some(parent) => self
+                                .consensus_manager
+                                .has_block(&parent)
+                                .unwrap_or(false),
+                            None => true,
+                        };
+                        if connected {
+                            downloading = true;
+                            downloaded_in_pass = 0;
+                            in_flight = 0;
+                            log_p2p(&format!(
+                                "P2P peer {peer_addr}: downloading {} block(s)",
+                                pending_headers.len()
+                            ));
+                            while in_flight < P2P_SYNC_WINDOW {
+                                let Some(header) = pending_headers.pop_front() else {
+                                    break;
+                                };
+                                pending_hashes.remove(&header.hash);
+                                in_flight += 1;
+                                if !send_peer_msg(
+                                    &tx,
+                                    P2pMessage::RequestBlock { hash: header.hash },
+                                ) {
+                                    break 'peer;
+                                }
+                            }
+                        } else if had_new_headers {
+                            // Batch is detached from our local tip: walk backwards for
+                            // the preceding header batch.
+                            let high_hash = oldest_parent.unwrap_or(Hash::ZERO);
+                            let tip = local_tip(self);
+                            if !send_peer_msg(
+                                &tx,
+                                P2pMessage::RequestHeaders {
+                                    low_hash: tip,
+                                    high_hash,
+                                },
+                            ) {
+                                break 'peer;
+                            }
+                        } else {
+                            log_p2p(&format!(
+                                "P2P peer {peer_addr}: header batch does not connect to local tip; retrying later"
+                            ));
+                            pending_headers.clear();
+                            pending_hashes.clear();
+                        }
+                    }
+                    continue 'peer;
+                }
+                other => other,
+            };
+
+            let is_block = matches!(msg, P2pMessage::Block(_));
+            let replies = match router.handle_message(msg) {
+                Ok(replies) => replies,
+                Err(err) => {
+                    log_p2p(&format!("P2P peer {peer_addr}: flow error: {err}"));
+                    break 'peer;
+                }
+            };
+            for reply in replies {
+                if !send_peer_msg(&tx, reply) {
+                    break 'peer;
+                }
+            }
+            if is_block && downloading {
+                downloaded_in_pass += 1;
+                in_flight = in_flight.saturating_sub(1);
+                if let Some(header) = pending_headers.pop_front() {
+                    pending_hashes.remove(&header.hash);
+                    in_flight += 1;
+                    if !send_peer_msg(&tx, P2pMessage::RequestBlock { hash: header.hash }) {
+                        break 'peer;
+                    }
+                } else if in_flight == 0 {
+                    downloading = false;
+                    last_poll = Instant::now() - P2P_SYNC_POLL_INTERVAL;
+                    log_p2p(&format!(
+                        "P2P peer {peer_addr}: synced {downloaded_in_pass} block(s), tip={}",
+                        local_tip(self)
+                    ));
+                }
+            }
         }
+
+        drop(tx);
+        self.hub.unregister_peer(peer_addr);
+        let _ = writer.join();
+        log_p2p(&format!("P2P peer {peer_addr} disconnected"));
         Ok(())
+    }
+
+    /// Announces a locally accepted block to all connected P2P peers.
+    pub fn broadcast_block_inv(&self, hash: Hash) {
+        let _ = self
+            .hub
+            .broadcast(&P2pMessage::InvRelayBlock { hash }, None);
     }
 
     /// Serves an inbound P2P TCP peer connection using [`perform_responder_handshake`] and [`V6FlowRouter`].

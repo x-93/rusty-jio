@@ -34,20 +34,20 @@ impl NetworkType {
     /// Returns the default P2P TCP port for this network type.
     pub const fn default_p2p_port(self) -> u16 {
         match self {
-            Self::Mainnet => 16111,
-            Self::Testnet => 16211,
-            Self::Devnet => 16611,
-            Self::Simnet => 16511,
+            Self::Mainnet => 26111,
+            Self::Testnet => 26211,
+            Self::Devnet => 26611,
+            Self::Simnet => 26511,
         }
     }
 
     /// Returns the default gRPC port for this network type.
     pub const fn default_rpc_port(self) -> u16 {
         match self {
-            Self::Mainnet => 16110,
-            Self::Testnet => 16210,
-            Self::Devnet => 16610,
-            Self::Simnet => 16510,
+            Self::Mainnet => 26110,
+            Self::Testnet => 26210,
+            Self::Devnet => 26610,
+            Self::Simnet => 26510,
         }
     }
 
@@ -213,6 +213,14 @@ mod tests {
         );
         assert_eq!(NetworkId::from_str("mainnet"), Ok(NetworkId::MAINNET));
         assert_eq!(NetworkType::Mainnet.address_prefix_str(), "jio");
+        assert_eq!(NetworkType::Mainnet.default_p2p_port(), 26111);
+        assert_eq!(NetworkType::Mainnet.default_rpc_port(), 26110);
+        assert_eq!(NetworkType::Testnet.default_p2p_port(), 26211);
+        assert_eq!(NetworkType::Testnet.default_rpc_port(), 26210);
+        assert_eq!(NetworkType::Simnet.default_p2p_port(), 26511);
+        assert_eq!(NetworkType::Simnet.default_rpc_port(), 26510);
+        assert_eq!(NetworkType::Devnet.default_p2p_port(), 26611);
+        assert_eq!(NetworkType::Devnet.default_rpc_port(), 26610);
         assert!(NetworkId::from_str("unknown").is_err());
     }
 }

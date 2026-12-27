@@ -1152,6 +1152,7 @@ dependencies = [
  "jio-rpc-core",
  "jio-rpc-service",
  "jio-tower",
+ "jio-utils",
  "jio-utxoindex",
  "thiserror 2.0.21",
 ]

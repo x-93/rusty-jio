@@ -12,6 +12,18 @@ use crate::standard::{SigAlgorithm, verify_pq_signature};
 pub const MAX_SCRIPT_SIZE: usize = 10_000;
 /// Maximum number of non-push opcodes executed per script.
 pub const MAX_OPCODES_PER_SCRIPT: usize = 201;
+/// Maximum cumulative PQ-weighted sigop budget executed within a single script input.
+///
+/// Mirrors `SigOpWeight` mass units in `jio-consensus-core` (`Classical=1_000`,
+/// `MlDsa65=1_500`, `HybridSecpMlDsa65=2_000`, `SlhDsaShake128s=16_000`), capping a
+/// single input at 4 SLH-DSA checks (64,000 / 500,000 = 12.8% of `max_block_mass`),
+/// 32 Hybrid checks, 42 ML-DSA-65 checks, or 64 classical Schnorr checks.
+pub const MAX_SCRIPT_SIGOP_WEIGHT: u64 = 64_000;
+
+const SIGOP_WEIGHT_CLASSICAL: u64 = 1_000;
+const SIGOP_WEIGHT_MLDSA65: u64 = 1_500;
+const SIGOP_WEIGHT_HYBRID: u64 = 2_000;
+const SIGOP_WEIGHT_SLHDSA: u64 = 16_000;
 
 const OP_0: u8 = 0x00;
 const OP_PUSHDATA1: u8 = 0x4c;
@@ -25,16 +37,54 @@ const OP_BLAKE3: u8 = 0xaa;
 const OP_CHECKSIG: u8 = 0xac;
 
 /// Executes `signature_script` followed by `script_public_key` against `sighash`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ScriptEngine {
     stack: DataStack,
     op_count: usize,
+    sigop_weight: u64,
+    max_sigop_weight: u64,
+}
+
+impl Default for ScriptEngine {
+    fn default() -> Self {
+        Self {
+            stack: DataStack::default(),
+            op_count: 0,
+            sigop_weight: 0,
+            max_sigop_weight: MAX_SCRIPT_SIGOP_WEIGHT,
+        }
+    }
 }
 
 impl ScriptEngine {
-    /// Creates an empty [`ScriptEngine`].
+    /// Creates an empty [`ScriptEngine`] with [`MAX_SCRIPT_SIGOP_WEIGHT`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty [`ScriptEngine`] enforcing a custom runtime sigop-weight budget.
+    pub fn with_sigop_weight_budget(max_sigop_weight: u64) -> Self {
+        Self {
+            max_sigop_weight,
+            ..Self::default()
+        }
+    }
+
+    /// Returns the cumulative PQ-weighted sigop cost charged during execution.
+    pub const fn sigop_weight_used(&self) -> u64 {
+        self.sigop_weight
+    }
+
+    fn charge_sigop_weight(&mut self, weight: u64) -> Result<()> {
+        let next = self
+            .sigop_weight
+            .checked_add(weight)
+            .ok_or(TxScriptError::InvalidScript)?;
+        if next > self.max_sigop_weight {
+            return Err(TxScriptError::InvalidScript);
+        }
+        self.sigop_weight = next;
+        Ok(())
     }
 
     /// Executes `sig_script` then `pubkey_script`, requiring a single truthy item on the stack.
@@ -140,24 +190,28 @@ impl ScriptEngine {
                 self.stack.push(digest.as_bytes().to_vec())?;
             }
             OP_CHECKSIG => {
+                self.charge_sigop_weight(SIGOP_WEIGHT_CLASSICAL)?;
                 let pk = self.stack.pop()?;
                 let sig = self.stack.pop()?;
                 verify_pq_signature(SigAlgorithm::Secp256k1, &pk, &sig, sighash)?;
                 self.stack.push(vec![1])?;
             }
             OP_CHECK_SIG_PQ => {
+                self.charge_sigop_weight(SIGOP_WEIGHT_MLDSA65)?;
                 let pk = self.stack.pop()?;
                 let sig = self.stack.pop()?;
                 verify_pq_signature(SigAlgorithm::MlDsa65, &pk, &sig, sighash)?;
                 self.stack.push(vec![1])?;
             }
             OP_CHECK_SIG_HYBRID => {
+                self.charge_sigop_weight(SIGOP_WEIGHT_HYBRID)?;
                 let pk = self.stack.pop()?;
                 let sig = self.stack.pop()?;
                 verify_pq_signature(SigAlgorithm::HybridSecpMlDsa65, &pk, &sig, sighash)?;
                 self.stack.push(vec![1])?;
             }
             OP_CHECK_SIG_SLHDSA => {
+                self.charge_sigop_weight(SIGOP_WEIGHT_SLHDSA)?;
                 let pk = self.stack.pop()?;
                 let sig = self.stack.pop()?;
                 verify_pq_signature(SigAlgorithm::SlhDsaShake128s, &pk, &sig, sighash)?;
@@ -197,5 +251,44 @@ mod tests {
         engine
             .execute(&sig_builder.drain(), &pk_builder.drain(), &sighash)
             .expect("valid p2pk script executes");
+        assert_eq!(engine.sigop_weight_used(), SIGOP_WEIGHT_CLASSICAL);
+    }
+
+    #[test]
+    fn runtime_sigop_weight_budget_rejects_excess_pq_sigops() {
+        let sighash = TransactionSigningHash::hash(b"sigop-budget");
+
+        // 4 SLH-DSA checks hit the exact 64_000 cap; a 5th MUST fail with InvalidScript
+        // before attempting signature verification.
+        let mut engine = ScriptEngine::new();
+        assert!(engine.charge_sigop_weight(SIGOP_WEIGHT_SLHDSA).is_ok());
+        assert!(engine.charge_sigop_weight(SIGOP_WEIGHT_SLHDSA).is_ok());
+        assert!(engine.charge_sigop_weight(SIGOP_WEIGHT_SLHDSA).is_ok());
+        assert!(engine.charge_sigop_weight(SIGOP_WEIGHT_SLHDSA).is_ok());
+        assert_eq!(engine.sigop_weight_used(), MAX_SCRIPT_SIGOP_WEIGHT);
+        assert_eq!(
+            engine.charge_sigop_weight(SIGOP_WEIGHT_SLHDSA),
+            Err(TxScriptError::InvalidScript)
+        );
+        // Budget counter must not overflow or advance on rejected charge.
+        assert_eq!(engine.sigop_weight_used(), MAX_SCRIPT_SIGOP_WEIGHT);
+
+        // End-to-end ScriptEngine::execute rejects OP_CHECK_SIG_SLHDSA when budget < 16_000
+        // with InvalidScript (NOT InvalidSignatureLength / StackUnderflow).
+        let mut tight = ScriptEngine::with_sigop_weight_budget(15_999);
+        assert_eq!(
+            tight.execute(&[OP_CHECK_SIG_SLHDSA], &[], &sighash),
+            Err(TxScriptError::InvalidScript)
+        );
+
+        // Custom budget allows 2 ML-DSA-65 checks (3_000) and rejects a 3rd (4_500 > 3_000).
+        let mut mldsa = ScriptEngine::with_sigop_weight_budget(3_000);
+        assert!(mldsa.charge_sigop_weight(SIGOP_WEIGHT_MLDSA65).is_ok());
+        assert!(mldsa.charge_sigop_weight(SIGOP_WEIGHT_MLDSA65).is_ok());
+        assert_eq!(mldsa.sigop_weight_used(), 3_000);
+        assert_eq!(
+            mldsa.charge_sigop_weight(SIGOP_WEIGHT_MLDSA65),
+            Err(TxScriptError::InvalidScript)
+        );
     }
 }

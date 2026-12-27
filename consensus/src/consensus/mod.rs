@@ -9,7 +9,7 @@ pub mod storage;
 pub mod test_consensus;
 pub mod utxo_set_override;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock};
 
 use jio_consensus_core::{
@@ -22,10 +22,9 @@ use jio_consensus_core::{
     errors::config::ConfigError,
     errors::consensus::ConsensusCoreError,
     header::Header,
-    quhash::{QuHash, QuHashError, UtxoQuHashExtensions, calc_utxo_entry_digest},
-    tx::Transaction,
-    utxo::{utxo_diff::UtxoDiff, utxo_view::ComposedUtxoView},
+    tx::{Transaction, TransactionOutpoint, UtxoEntry},
 };
+use jio_quhash::LtHash;
 use jio_consensus_notify::notification::Notification;
 use jio_core::{CoreError, Service};
 
@@ -36,7 +35,9 @@ use crate::pipeline::deps_manager::DepsManager;
 use crate::pipeline::header_processor::processor::HeaderProcessor;
 use crate::pipeline::monitor::PipelineMonitor;
 use crate::pipeline::pruning_processor::processor::PruningProcessor;
-use crate::pipeline::virtual_processor::VirtualProcessor;
+use crate::pipeline::virtual_processor::{
+    VirtualProcessor, encode_utxo_for_lthash, seed_lthash_from_utxo_set,
+};
 use jio_database::{DbError, KeyValueStore};
 use jio_hashes::Hash;
 use jio_pow::EpochScratchpad;
@@ -55,14 +56,13 @@ use crate::model::stores::utxo_multisets::DbUtxoMultisetsStore;
 use crate::model::stores::utxo_set::DbUtxoSetStore;
 use crate::model::stores::virtual_state::{DbVirtualStateStore, VirtualState};
 use crate::pipeline::header_processor::post_pow_validation::validate_header_pow;
-use crate::pipeline::header_processor::pre_pow_validation::validate_header_pre_pow;
-use crate::pipeline::header_processor::processor::unix_now_ms;
+use crate::pipeline::header_processor::pre_ghostdag_validation::validate_header_pre_ghostdag;
+use crate::pipeline::header_processor::pre_pow_validation::validate_header_pre_pow_with_statuses;
+use crate::pipeline::header_processor::processor::validate_parents_by_level;
 use crate::processes::coinbase::calc_block_subsidy;
-use crate::processes::ghostdag::ordering::SortableBlock;
 use crate::processes::ghostdag::protocol::GhostdagManager;
 use crate::processes::reachability::inquirer::ReachabilityInquirer;
 use crate::processes::reachability::tree::ReachabilityTree;
-use crate::processes::window::compute_window_state;
 
 /// Maximum number of 4 MiB PoW epoch scratchpads retained in RAM (16 MiB cap).
 const MAX_CACHED_EPOCHS: usize = 4;
@@ -86,7 +86,8 @@ pub struct ConsensusEngine<S: KeyValueStore> {
     utxo_commitments: Arc<DbUtxoMultisetsStore<S>>,
     utxo_set: Arc<DbUtxoSetStore<S>>,
     virtual_state: Arc<DbVirtualStateStore<S>>,
-    quhash: RwLock<QuHash>,
+    lthash: RwLock<LtHash>,
+    pruning_point_cache: RwLock<Hash>,
     epoch_cache: RwLock<VecDeque<(Hash, Arc<EpochScratchpad>)>>,
     deps_manager: Arc<DepsManager>,
     pipeline_monitor: Arc<PipelineMonitor>,
@@ -115,7 +116,7 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
         }
         let store = Arc::new(store);
         let storage = ConsensusStorage::new(Arc::clone(&store), &CachePolicyBuilder::default());
-        let services = ConsensusServices::new(&storage);
+        let services = ConsensusServices::with_params(&storage, &params);
 
         let headers = Arc::clone(&storage.headers);
         let statuses = Arc::clone(&storage.statuses);
@@ -131,17 +132,15 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
         let virtual_state = Arc::clone(&storage.virtual_state);
 
         let genesis_block = Block::from(&params.genesis);
-        let mut quhash = QuHash::new();
         let already_initialized =
             virtual_state.get()?.is_some() && headers.has(params.genesis.hash)?;
 
-        if already_initialized {
-            for (outpoint, entry) in utxo_set.entries()? {
-                quhash.add_utxo(&outpoint, &entry)?;
-            }
+        let lthash = if already_initialized {
+            seed_lthash_from_utxo_set(&utxo_set)?
         } else {
+            let empty_lthash = LtHash::new();
             let genesis_gd = GhostdagData::default();
-            let genesis_utxo_commitment = quhash.finalize();
+            let genesis_utxo_commitment = Hash::from_bytes(empty_lthash.digest());
 
             headers.insert(&genesis_block.header)?;
             statuses.set(params.genesis.hash, BlockStatus::StatusUTXOValid)?;
@@ -151,24 +150,39 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
             tips.set(&[params.genesis.hash])?;
             block_txs.insert(params.genesis.hash, &genesis_block.transactions)?;
             utxo_commitments.insert(params.genesis.hash, genesis_utxo_commitment)?;
-            let genesis_virtual_gd = GhostdagManager::new(
-                params.genesis.hash,
-                params.ghostdag_k,
-                Arc::clone(&ghostdag),
-                Arc::clone(&relations),
-                Arc::clone(&headers),
-                Arc::clone(&reachability),
-            )
-            .ghostdag(&[params.genesis.hash], None)?;
             virtual_state.set(&VirtualState {
                 parents: vec![params.genesis.hash],
                 daa_score: genesis_block.header.daa_score,
                 bits: genesis_block.header.bits,
                 past_median_time: genesis_block.header.timestamp,
-                ghostdag_data: genesis_virtual_gd,
+                ghostdag_data: genesis_gd,
                 utxo_commitment: genesis_utxo_commitment,
             })?;
-        }
+            empty_lthash
+        };
+
+        let active_pruning_point = if already_initialized {
+            match storage.pruning.get()? {
+                Some(info) => info.pruning_point,
+                None => {
+                    let info = crate::model::stores::pruning::PruningPointInfo {
+                        pruning_point: params.genesis.hash,
+                        index: 0,
+                    };
+                    storage.past_pruning_points.insert(0, params.genesis.hash)?;
+                    storage.pruning.set(info)?;
+                    params.genesis.hash
+                }
+            }
+        } else {
+            let info = crate::model::stores::pruning::PruningPointInfo {
+                pruning_point: params.genesis.hash,
+                index: 0,
+            };
+            storage.past_pruning_points.insert(0, params.genesis.hash)?;
+            storage.pruning.set(info)?;
+            params.genesis.hash
+        };
 
         Ok(Self {
             params,
@@ -187,7 +201,8 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
             utxo_commitments,
             utxo_set,
             virtual_state,
-            quhash: RwLock::new(quhash),
+            lthash: RwLock::new(lthash),
+            pruning_point_cache: RwLock::new(active_pruning_point),
             epoch_cache: RwLock::new(VecDeque::with_capacity(MAX_CACHED_EPOCHS)),
             deps_manager: Arc::new(DepsManager::new()),
             pipeline_monitor: Arc::new(PipelineMonitor::new()),
@@ -249,13 +264,90 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
             self.params.coinbase_maturity,
         )
         .map_err(ConsensusError::TxValidation)?;
-        let mass = jio_consensus_core::mass::calc_tx_compute_mass(tx);
+        let mass = jio_consensus_core::mass::calc_tx_compute_mass_pq(tx);
         Ok((mass, fee))
     }
 
     /// Returns the active PoW epoch seed (anchored at genesis until DAA epoch rotation).
     pub const fn epoch_seed(&self) -> Hash {
         self.params.genesis.hash
+    }
+
+    /// Returns the active persisted pruning point hash (`O(1)` cached read).
+    pub fn current_pruning_point(&self) -> Hash {
+        self.pruning_point_cache
+            .read()
+            .map(|guard| *guard)
+            .unwrap_or(self.params.genesis.hash)
+    }
+
+    /// Returns the historical pruning point recorded at `index`, if present.
+    pub fn past_pruning_point(&self, index: u64) -> Result<Option<Hash>, ConsensusError> {
+        Ok(self.storage.past_pruning_points.get(index)?)
+    }
+
+    /// Safely prunes up to `max_to_prune` finalized `block_txs` bodies strictly below the
+    /// active pruning point while keeping headers, GHOSTDAG, reachability, active tips,
+    /// `pruning_point`, `genesis`, and the live UTXO set intact.
+    pub fn prune_finalized_block_bodies(&self, max_to_prune: usize) -> Result<usize, ConsensusError> {
+        if max_to_prune == 0 {
+            return Ok(0);
+        }
+        let _write_guard = self
+            .block_write_lock
+            .lock()
+            .map_err(|_| DbError::LockPoisoned)?;
+        let active_pruning_point = self.current_pruning_point();
+        PruningProcessor::new(&self.storage, &self.params)
+            .prune_finalized_block_bodies(active_pruning_point, max_to_prune)
+    }
+
+    /// Exports a consistent point-in-time `(utxo_commitment, entries)` snapshot for IBD sync,
+    /// sorted deterministically by `(outpoint.transaction_id, outpoint.index)`.
+    pub fn export_utxo_snapshot(
+        &self,
+    ) -> Result<(Hash, Vec<(TransactionOutpoint, UtxoEntry)>), ConsensusError> {
+        let _write_guard = self
+            .block_write_lock
+            .lock()
+            .map_err(|_| DbError::LockPoisoned)?;
+        let commitment = {
+            let guard = self.lthash.read().map_err(|_| DbError::LockPoisoned)?;
+            Hash::from_bytes(guard.digest())
+        };
+        if let Some(vs) = self.virtual_state.get()?
+            && vs.utxo_commitment != commitment
+        {
+            return Err(
+                DbError::Backend("utxo snapshot commitment mismatch".to_string()).into(),
+            );
+        }
+        let mut entries = self.utxo_set.entries()?;
+        entries.sort_unstable_by(|(a, _), (b, _)| {
+            a.transaction_id
+                .cmp(&b.transaction_id)
+                .then_with(|| a.index.cmp(&b.index))
+        });
+        Ok((commitment, entries))
+    }
+
+    /// Deterministically verifies a UTXO snapshot against `expected_commitment` using
+    /// order-independent [`LtHash`] reconstruction (`encode_utxo_for_lthash`).
+    ///
+    /// Rejects duplicate outpoints so snapshots must represent a strict set of live UTXOs.
+    pub fn verify_utxo_snapshot(
+        expected_commitment: Hash,
+        entries: &[(TransactionOutpoint, UtxoEntry)],
+    ) -> bool {
+        let mut seen = std::collections::HashSet::with_capacity(entries.len());
+        let mut lthash = LtHash::new();
+        for (outpoint, entry) in entries {
+            if !seen.insert(outpoint) {
+                return false;
+            }
+            lthash.add_bytes(&encode_utxo_for_lthash(outpoint, entry));
+        }
+        Hash::from_bytes(lthash.digest()) == expected_commitment
     }
 
     /// Returns current unreferenced DAG tip hashes.
@@ -268,7 +360,7 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
         Ok(self.ghostdag.get(*hash)?)
     }
 
-    /// Returns the stored QuHash UTXO commitment for `hash`, if recorded.
+    /// Returns the stored LtHash UTXO commitment for `hash`, if recorded.
     pub fn utxo_commitment(&self, hash: &Hash) -> Result<Option<Hash>, ConsensusError> {
         Ok(self.utxo_commitments.get(*hash)?)
     }
@@ -312,9 +404,8 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
             .epoch_cache
             .write()
             .map_err(|_| DbError::LockPoisoned)?;
-        if let Some(pos) = guard.iter().position(|(seed, _)| *seed == epoch_seed)
-            && let Some(entry) = guard.remove(pos)
-        {
+        if let Some(pos) = guard.iter().position(|(seed, _)| *seed == epoch_seed) {
+            let entry = guard.remove(pos).expect("index verified");
             let pad = Arc::clone(&entry.1);
             guard.push_back(entry);
             return Ok(pad);
@@ -350,128 +441,54 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
             })
             .into());
         }
-        validate_header_pre_pow(header, &self.headers)?;
-        let max_tolerance_ms = self
-            .params
-            .legacy_timestamp_deviation_tolerance
-            .max(self.params.new_timestamp_deviation_tolerance)
-            .saturating_mul(1000);
-        let max_allowed_ts = unix_now_ms().saturating_add(max_tolerance_ms);
-        if header.timestamp > max_allowed_ts {
-            return Err(
-                ConsensusCoreError::from(BlockError::TimestampTooFarInFuture {
-                    timestamp: header.timestamp,
-                    max_allowed: max_allowed_ts,
-                })
-                .into(),
-            );
-        }
+        validate_header_pre_pow_with_statuses(header, &self.headers, &self.statuses)?;
         let scratchpad = self.epoch_scratchpad(self.epoch_seed())?;
         validate_header_pow(header, scratchpad)
     }
 
-    /// Computes the [`UtxoDiff`] transforming `from_sp`'s UTXO set into `to_sp`'s UTXO set
-    /// along selected-parent chains (returns an empty diff immediately when `from_sp == to_sp`).
-    fn compute_chain_utxo_diff(
-        &self,
-        from_sp: Hash,
-        to_sp: Hash,
-    ) -> Result<UtxoDiff, ConsensusError> {
-        if from_sp == to_sp {
-            return Ok(UtxoDiff::default());
-        }
-
-        let mut from_path = Vec::new();
-        let mut to_path = Vec::new();
-        let mut from_seen = HashSet::new();
-        let mut to_seen = HashSet::new();
-        let mut from_cur = from_sp;
-        let mut to_cur = to_sp;
-        from_seen.insert(from_cur);
-        to_seen.insert(to_cur);
-
-        let lca = loop {
-            if to_seen.contains(&from_cur) {
-                break from_cur;
-            }
-            if from_seen.contains(&to_cur) {
-                break to_cur;
-            }
-            let mut advanced = false;
-            if from_cur != Hash::ZERO && from_cur != self.params.genesis.hash {
-                let next = self
-                    .ghostdag
-                    .get(from_cur)?
-                    .map(|gd| gd.selected_parent)
-                    .unwrap_or(Hash::ZERO);
-                from_path.push(from_cur);
-                from_cur = next;
-                from_seen.insert(from_cur);
-                advanced = true;
-            }
-            if to_cur != Hash::ZERO && to_cur != self.params.genesis.hash {
-                let next = self
-                    .ghostdag
-                    .get(to_cur)?
-                    .map(|gd| gd.selected_parent)
-                    .unwrap_or(Hash::ZERO);
-                to_path.push(to_cur);
-                to_cur = next;
-                to_seen.insert(to_cur);
-                advanced = true;
-            }
-            if !advanced {
-                break self.params.genesis.hash;
-            }
-        };
-
-        // Trim paths strictly above `lca`.
-        if let Some(pos) = from_path.iter().position(|&h| h == lca) {
-            from_path.truncate(pos);
-        }
-        if let Some(pos) = to_path.iter().position(|&h| h == lca) {
-            to_path.truncate(pos);
-        }
-
-        let mut combined = UtxoDiff::default();
-        for hash in from_path {
-            if let Some(diff) = self.utxo_diffs.get(hash)? {
-                combined.with_diff_in_place(&diff.reversed()).map_err(|e| {
-                    ConsensusError::Core(ConsensusCoreError::Utxo(e))
-                })?;
-            }
-        }
-        for hash in to_path.into_iter().rev() {
-            if let Some(diff) = self.utxo_diffs.get(hash)? {
-                combined.with_diff_in_place(&diff).map_err(|e| {
-                    ConsensusError::Core(ConsensusCoreError::Utxo(e))
-                })?;
-            }
-        }
-        Ok(combined)
-    }
-
-    /// Validates and atomically records a [`Block`] through the staged pipeline
-    /// (`HeaderProcessor` -> body validation -> UTXO/coinbase preparation -> atomic commit).
+    /// Validates and records a [`Block`] through the staged pipeline
+    /// (`HeaderProcessor` -> `BlockBodyProcessor` -> `VirtualProcessor` -> `PruningProcessor`).
+    ///
+    /// Phase 1 runs stateless CPU-heavy validation **outside** `block_write_lock` so multiple
+    /// cores can verify 4 MiB PoW, header hashing, parent uniqueness, merkle roots, and
+    /// PQ-weighted body mass concurrently. Phase 2 acquires `block_write_lock` strictly for
+    /// TOCTOU-safe DAG-dependent checks, header/body persistence, and the atomic virtual commit.
     pub fn submit_block(&self, block: &Block) -> Result<Hash, ConsensusError> {
-        let _write_guard = self
-            .block_write_lock
-            .lock()
-            .map_err(|_| DbError::LockPoisoned)?;
+        // ---- Phase 1: lock-free stateless validation (parallel across CPU cores) ----
         let hash = jio_consensus_core::hashing::header::hash(&block.header);
-        if block.header.hash != hash {
-            return Err(ConsensusCoreError::InvalidHeaderHash.into());
-        }
         if self.headers.has(hash)? {
             return Err(ConsensusError::DuplicateBlock(hash));
         }
 
-        let scratchpad = self.epoch_scratchpad(self.epoch_seed())?;
-        let header_processor = HeaderProcessor::new(&self.storage, &self.params);
+        validate_header_pre_ghostdag(&block.header, &self.params)?;
+        validate_parents_by_level(&block.header, &self.params)?;
+        if block.header.hash != hash {
+            return Err(ConsensusCoreError::InvalidHeaderHash.into());
+        }
 
-        // === Phase 1: Pure validation (zero writes to any store or QuHash) ===
-        let ghostdag_data =
-            header_processor.validate_header_stage(&block.header, scratchpad)?;
+        let parents = block.header.direct_parents();
+        let mut seen_parents = std::collections::HashSet::with_capacity(parents.len());
+        for &parent in parents {
+            if !seen_parents.insert(parent) {
+                return Err(ConsensusCoreError::from(BlockError::DuplicateParent(parent)).into());
+            }
+        }
+        // Fast read-only hint check before burning 4 MiB PoW CPU on orphan/unknown or known-invalid
+        // parents; re-checked under `block_write_lock` below to prevent TOCTOU races.
+        for &parent in parents {
+            if !self.headers.has(parent)? {
+                return Err(ConsensusError::MissingParent(parent));
+            }
+            if matches!(self.statuses.get(parent)?, Some(BlockStatus::StatusInvalid)) {
+                return Err(ConsensusCoreError::from(BlockError::InvalidParent(parent)).into());
+            }
+        }
+
+        let scratchpad = self.epoch_scratchpad(self.epoch_seed())?;
+        validate_header_pow(&block.header, scratchpad)?;
+
+        // Body isolation (merkle root, coinbase placement, duplicate txids, isolated tx rules)
+        // and PQ-weighted mass / MAX_SOMPI coinbase bounds require zero DAG write lock.
         crate::pipeline::body_processor::body_validation_in_isolation::validate_body_in_isolation(
             block,
         )?;
@@ -480,136 +497,97 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
             &self.params,
         )?;
 
-        let old_tips = self.tips.get()?;
-        let old_vs = self.virtual_state.get()?;
-        let gd_manager = GhostdagManager::new(
+        // ---- Phase 2: serialized DAG-dependent validation & atomic commit ----
+        let _write_guard = self
+            .block_write_lock
+            .lock()
+            .map_err(|_| DbError::LockPoisoned)?;
+        if self.headers.has(hash)? {
+            return Err(ConsensusError::DuplicateBlock(hash));
+        }
+        validate_header_pre_pow_with_statuses(&block.header, &self.headers, &self.statuses)?;
+
+        let header_processor = HeaderProcessor::new(&self.storage, &self.params);
+        let ghostdag_data = GhostdagManager::new(
             self.params.genesis.hash,
             self.params.ghostdag_k,
-            Arc::clone(&self.ghostdag),
-            Arc::clone(&self.relations),
-            Arc::clone(&self.headers),
-            Arc::clone(&self.reachability),
-        );
-        let old_virtual_sp = if old_tips.is_empty() {
-            self.params.genesis.hash
-        } else {
-            gd_manager.find_selected_parent(old_tips.iter().copied())?
-        };
-        let old_virtual_blue_work = self
-            .ghostdag
-            .get(old_virtual_sp)?
-            .map(|gd| gd.blue_work)
-            .unwrap_or_default();
+            Arc::clone(&self.storage.ghostdag),
+            Arc::clone(&self.storage.relations),
+            Arc::clone(&self.storage.headers),
+            Arc::clone(&self.storage.reachability),
+        )
+        .ghostdag(parents)?;
 
-        let becomes_virtual_tip = SortableBlock::new(hash, ghostdag_data.blue_work)
-            > SortableBlock::new(old_virtual_sp, old_virtual_blue_work);
+        let mergeset_size = ghostdag_data.mergeset_size() as u64;
+        if mergeset_size > self.params.mergeset_size_limit {
+            return Err(
+                ConsensusCoreError::from(BlockError::MergesetSizeLimitExceeded {
+                    actual: mergeset_size,
+                    max: self.params.mergeset_size_limit,
+                })
+                .into(),
+            );
+        }
 
-        let sp = ghostdag_data.selected_parent;
-        let sp_compact = self
+        let sp_daa_score = self
+            .storage
             .headers
-            .get_compact(sp)?
-            .ok_or(ConsensusError::MissingParent(sp))?;
-        let (_, sp_pmt) = compute_window_state(
-            &self.headers,
-            &self.ghostdag,
-            &self.params,
-            sp,
-            sp_compact.daa_score,
-            sp_compact.bits,
-        )?;
+            .get_compact(ghostdag_data.selected_parent)?
+            .map_or(0, |c| c.daa_score);
+        let parent_pmt = header_processor
+            .calc_parent_past_median_time(ghostdag_data.selected_parent, sp_daa_score)?;
+        if block.header.timestamp <= parent_pmt {
+            return Err(ConsensusCoreError::TimeTooOld {
+                timestamp: block.header.timestamp,
+                past_median_time: parent_pmt,
+            }
+            .into());
+        }
+        if block.header.blue_score != ghostdag_data.blue_score {
+            return Err(ConsensusCoreError::from(BlockError::InvalidBlueScore {
+                got: block.header.blue_score,
+                expected: ghostdag_data.blue_score,
+            })
+            .into());
+        }
+        if block.header.blue_work != ghostdag_data.blue_work {
+            return Err(ConsensusCoreError::from(BlockError::InvalidBlueWork {
+                got: block.header.blue_work,
+                expected: ghostdag_data.blue_work,
+            })
+            .into());
+        }
+        header_processor.validate_header_daa_and_bits(&block.header, &ghostdag_data)?;
 
-        let rebase_diff = self.compute_chain_utxo_diff(old_virtual_sp, sp)?;
-        let base_view = ComposedUtxoView::new(&*self.utxo_set, &rebase_diff);
-        let prepared = VirtualProcessor::new(&self.storage, &self.params, &self.quhash)
-            .prepare_block(block, &ghostdag_data, &base_view, sp_pmt)?;
-
-        let (total_virtual_diff, maybe_new_vs_window) = if becomes_virtual_tip {
-            let total_diff = rebase_diff
-                .with_diff(&prepared.resolution.utxo_diff)
-                .map_err(|e| ConsensusError::Core(ConsensusCoreError::Utxo(e)))?;
-            let qh_guard = self.quhash.read().map_err(|_| DbError::LockPoisoned)?;
-            preflight_quhash_diff(&qh_guard, &total_diff)?;
-            drop(qh_guard);
-            (Some(total_diff), Some(()))
-        } else {
-            (None, None)
-        };
-
-        // === Phase 2: Commit (all validation succeeded) ===
         header_processor.commit_header(&block.header, &ghostdag_data)?;
         self.pipeline_monitor.inc_headers();
 
-        self.storage.block_txs.insert(hash, &block.transactions)?;
+        self.storage
+            .block_txs
+            .insert(block.header.hash, &block.transactions)?;
         self.pipeline_monitor.inc_bodies();
 
-        self.storage
-            .utxo_diffs
-            .insert(hash, &prepared.resolution.utxo_diff)?;
-        self.storage
-            .acceptance_data
-            .insert(hash, &prepared.resolution.acceptance_data)?;
-
-        let new_tips = self
-            .storage
-            .tips
-            .add_tip(hash, block.header.direct_parents())?;
-        self.storage
-            .statuses
-            .set(hash, BlockStatus::StatusUTXOValid)?;
-
-        let virtual_gd = gd_manager.ghostdag(&new_tips, None)?;
-
-        let (next_vs_sp, next_vs_daa, next_vs_bits, next_vs_pmt, next_vs_commitment) =
-            if let (Some(total_diff), Some(())) = (total_virtual_diff, maybe_new_vs_window) {
-                let mut qh = self.quhash.write().map_err(|_| DbError::LockPoisoned)?;
-                preflight_quhash_diff(&qh, &total_diff)?;
-                self.storage.utxo_set.apply_diff(&total_diff)?;
-                qh.apply_utxo_diff(&total_diff)?;
-                let new_commitment = qh.finalize();
-                drop(qh);
-
-                self.storage
-                    .utxo_commitments
-                    .insert(hash, new_commitment)?;
-                let (next_bits, past_median_time) = compute_window_state(
-                    &self.headers,
-                    &self.ghostdag,
-                    &self.params,
-                    hash,
-                    block.header.daa_score,
-                    block.header.bits,
-                )?;
-                (
-                    hash,
-                    block.header.daa_score,
-                    next_bits,
-                    past_median_time,
-                    new_commitment,
-                )
-            } else {
-                // Side-chain block: NEVER mutate global utxo_set/quhash or overwrite tip metrics.
-                let preserved = old_vs.ok_or(ConsensusError::MissingParent(old_virtual_sp))?;
-                (
-                    old_virtual_sp,
-                    preserved.daa_score,
-                    preserved.bits,
-                    preserved.past_median_time,
-                    preserved.utxo_commitment,
-                )
-            };
-
-        self.virtual_state.set(&VirtualState {
-            parents: new_tips,
-            daa_score: next_vs_daa,
-            bits: next_vs_bits,
-            past_median_time: next_vs_pmt,
-            ghostdag_data: virtual_gd,
-            utxo_commitment: next_vs_commitment,
-        })?;
+        let active_pruning_point = self.current_pruning_point();
+        let virtual_state = VirtualProcessor::new(&self.storage, &self.params, &self.lthash)
+            .process_block_with_pruning_point(
+                block,
+                &ghostdag_data,
+                active_pruning_point,
+            )?;
         self.pipeline_monitor.inc_virtual();
 
-        let _ = PruningProcessor::new(&self.storage, &self.params)
-            .check_pruning_ready(next_vs_sp, next_vs_daa)?;
+        let virtual_selected_parent = if virtual_state.ghostdag_data.selected_parent == Hash::ZERO {
+            self.params.genesis.hash
+        } else {
+            virtual_state.ghostdag_data.selected_parent
+        };
+
+        if let Some(next_pp) = PruningProcessor::new(&self.storage, &self.params)
+            .try_advance_pruning_point(virtual_selected_parent)?
+            && let Ok(mut guard) = self.pruning_point_cache.write()
+        {
+            *guard = next_pp.pruning_point;
+        }
         self.pipeline_monitor.inc_pruning();
 
         let _note = Notification::BlockAdded { hash };
@@ -716,28 +694,19 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
     }
 }
 
-fn preflight_quhash_diff(qh: &QuHash, diff: &UtxoDiff) -> Result<(), QuHashError> {
-    let mut removed = HashSet::with_capacity(diff.remove.len());
-    for (outpoint, entry) in &diff.remove {
-        let digest = calc_utxo_entry_digest(outpoint, entry);
-        if !qh.contains_digest(&digest) {
-            return Err(QuHashError::MissingElement(digest));
-        }
-        removed.insert(digest);
-    }
-    for (outpoint, entry) in &diff.add {
-        let digest = calc_utxo_entry_digest(outpoint, entry);
-        if qh.contains_digest(&digest) && !removed.contains(&digest) {
-            return Err(QuHashError::DuplicateElement(digest));
-        }
-    }
-    Ok(())
-}
-
-fn to_core_error(err: ConsensusError) -> ConsensusCoreError {
+pub(crate) fn to_core_error(err: ConsensusError) -> ConsensusCoreError {
     match err {
         ConsensusError::Core(core_err) => core_err,
-        _ => ConsensusCoreError::MissingParents,
+        ConsensusError::Database(db_err) => ConsensusCoreError::Database(db_err.to_string()),
+        ConsensusError::Pow(pow_err) => ConsensusCoreError::Pow(pow_err.to_string()),
+        ConsensusError::MissingParent(hash) => ConsensusCoreError::MissingParent(hash),
+        ConsensusError::InvalidPow => ConsensusCoreError::InvalidPow,
+        ConsensusError::DuplicateBlock(hash) => ConsensusCoreError::DuplicateBlock(hash),
+        ConsensusError::Virtual(v_err) => ConsensusCoreError::Virtual(v_err.to_string()),
+        ConsensusError::QuHash(qh_err) => ConsensusCoreError::QuHash(qh_err),
+        ConsensusError::TxValidation(tx_err) => {
+            ConsensusCoreError::TxValidation(tx_err.to_string())
+        }
     }
 }
 
@@ -813,7 +782,9 @@ impl<S: KeyValueStore + 'static> jio_consensus_core::api::ConsensusApi for Conse
         Ok(self
             .get_virtual_state()
             .map_err(to_core_error)?
-            .map_or(self.params.genesis.hash, |vs| vs.ghostdag_data.selected_parent))
+            .map(|vs| vs.ghostdag_data.selected_parent)
+            .filter(|&h| h != Hash::ZERO)
+            .unwrap_or(self.params.genesis.hash))
     }
 
     fn get_sink_timestamp(&self) -> Result<u64, ConsensusCoreError> {
@@ -883,7 +854,7 @@ impl<S: KeyValueStore + 'static> jio_consensus_core::api::ConsensusApi for Conse
     }
 
     fn pruning_point(&self) -> Hash {
-        self.params.genesis.hash
+        self.current_pruning_point()
     }
 
     fn creation_timestamp(&self) -> u64 {

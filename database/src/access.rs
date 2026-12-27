@@ -3,7 +3,7 @@
 use std::sync::{Arc, RwLock};
 
 use crate::cache::{CachePolicy, DbCache};
-use crate::db::{DbEntries, KeyValueStore};
+use crate::db::{DbEntries, KeyValueStore, WriteBatch};
 use crate::errors::DbError;
 use crate::key::DbKey;
 
@@ -42,6 +42,19 @@ impl<S: KeyValueStore> DbAccess<S> {
     pub fn has(&self, key: &[u8]) -> Result<bool, DbError> {
         let full = DbKey::new(&self.prefix, key);
         self.store.contains(full.as_bytes())
+    }
+
+    /// Returns the full prefixed key bytes for `key`.
+    pub fn prefixed_key(&self, key: &[u8]) -> Vec<u8> {
+        let mut full = Vec::with_capacity(self.prefix.len() + key.len());
+        full.extend_from_slice(&self.prefix);
+        full.extend_from_slice(key);
+        full
+    }
+
+    /// Applies a pre-prefixed [`WriteBatch`] atomically to the underlying store.
+    pub fn write_batch(&self, batch: WriteBatch) -> Result<(), DbError> {
+        self.store.write_batch(batch)
     }
 
     /// Scans all `(suffix_key, value)` pairs belonging to this accessor's prefix.

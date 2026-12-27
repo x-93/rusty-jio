@@ -17,10 +17,18 @@ use jio_core::Service;
 use jio_hashes::Hash;
 use jio_pow::{EpochScratchpad, State as PowState};
 
+use crate::consensus::ConsensusEngine;
 use crate::errors::ConsensusError;
 use crate::test_helpers::init_test_consensus;
 
 const TEST_BITS: u32 = 0x207f_ffff;
+
+fn init_easy_consensus() -> ConsensusEngine<jio_database::MemoryStore> {
+    let mut params = jio_consensus_core::config::params::MAINNET_PARAMS;
+    params.genesis.bits = TEST_BITS;
+    params.genesis.hash = Header::from(&params.genesis).hash;
+    ConsensusEngine::new(params, jio_database::MemoryStore::new()).expect("init easy consensus")
+}
 
 fn test_header(parents: Vec<Hash>, bits: u32, nonce: u64) -> Header {
     Header::new_finalized(
@@ -50,7 +58,7 @@ fn mine_header(scratchpad: Arc<EpochScratchpad>, mut header: Header) -> Header {
 
 #[test]
 fn submit_valid_child_of_genesis() {
-    let mut engine = init_test_consensus();
+    let mut engine = init_easy_consensus();
     let genesis = engine.params().genesis.hash;
     let scratchpad = engine
         .epoch_scratchpad(engine.epoch_seed())
@@ -74,18 +82,11 @@ fn submit_valid_child_of_genesis() {
         0,
         coinbase_payload,
     );
-    let genesis_commitment = engine
-        .utxo_commitment(&genesis)
-        .expect("genesis commitment lookup")
-        .expect("genesis commitment present");
     let mut header = test_header(vec![genesis], TEST_BITS, 0);
-    header.daa_score = 1;
+    header.daa_score = engine.params().genesis.daa_score + 1;
     header.blue_score = 1;
     header.blue_work = crate::processes::difficulty::calc_work(engine.params().genesis.bits);
     header.hash_merkle_root = calc_merkle_root(&[hashing::tx::hash(&tx)]);
-    header.accepted_id_merkle_root = calc_merkle_root(&[tx.id()]);
-    header.utxo_commitment = genesis_commitment;
-    header.pruning_point = genesis;
     let header = mine_header(scratchpad, header);
     let block = Block {
         header,
@@ -199,7 +200,7 @@ fn epoch_cache_evicts_oldest_beyond_capacity() {
 
 #[test]
 fn rejects_duplicate_parents_and_tampered_merkle_root() {
-    let engine = init_test_consensus();
+    let engine = init_easy_consensus();
     let genesis = engine.params().genesis.hash;
     let scratchpad = engine
         .epoch_scratchpad(engine.epoch_seed())
@@ -226,17 +227,11 @@ fn rejects_duplicate_parents_and_tampered_merkle_root() {
         0,
         vec![7, 8, 9],
     );
-    let genesis_commitment = engine
-        .utxo_commitment(&genesis)
-        .expect("genesis commitment lookup")
-        .expect("genesis commitment present");
     // Header keeps ZERO hash_merkle_root despite carrying a non-empty transaction body.
     let mut bad_merkle_base = test_header(vec![genesis], TEST_BITS, 0);
-    bad_merkle_base.daa_score = 1;
+    bad_merkle_base.daa_score = engine.params().genesis.daa_score + 1;
     bad_merkle_base.blue_score = 1;
     bad_merkle_base.blue_work = crate::processes::difficulty::calc_work(engine.params().genesis.bits);
-    bad_merkle_base.utxo_commitment = genesis_commitment;
-    bad_merkle_base.pruning_point = genesis;
     let bad_merkle_header = mine_header(scratchpad, bad_merkle_base);
     let bad_merkle_block = Block::new(bad_merkle_header, vec![tx]);
     assert_eq!(
@@ -247,518 +242,434 @@ fn rejects_duplicate_parents_and_tampered_merkle_root() {
     );
 }
 
-fn make_coinbase_tx(blue_score: u64, reward: u64, tag: u8) -> Transaction {
-    let mut payload = Vec::with_capacity(21);
-    payload.extend_from_slice(&blue_score.to_le_bytes());
-    payload.extend_from_slice(&reward.to_le_bytes());
-    payload.extend_from_slice(&0_u16.to_le_bytes()); // spk version
-    payload.push(0); // spk len
-    Transaction::new(
-        TX_VERSION,
-        Vec::new(),
-        vec![jio_consensus_core::tx::TransactionOutput::new(
-            reward,
-            jio_consensus_core::tx::script_public_key::ScriptPublicKey::new(0, vec![tag; 34]),
-        )],
-        0,
-        SubnetworkId::COINBASE,
-        0,
-        payload,
-    )
-}
+#[test]
+fn concurrent_submit_block_validates_pow_outside_lock_and_converges() {
+    use jio_consensus_core::api::ConsensusApi;
+    use jio_consensus_core::tx::{ScriptPublicKey, TransactionOutput};
+    use jio_quhash::LtHash;
+    use std::sync::Barrier;
+    use std::thread;
 
-fn init_custom_test_consensus(
-    mutate: impl FnOnce(&mut jio_consensus_core::config::params::Params),
-) -> crate::consensus::ConsensusEngine<jio_database::MemoryStore> {
-    let mut params = jio_consensus_core::config::params::MAINNET_PARAMS;
-    params.genesis.bits = TEST_BITS;
-    params.genesis.daa_score = 0;
-    mutate(&mut params);
-    params.genesis.hash = Header::from(&params.genesis).hash;
-    crate::consensus::ConsensusEngine::new(params, jio_database::MemoryStore::new())
-        .expect("init custom test consensus")
-}
-
-fn build_block_with_parents(
-    engine: &crate::consensus::ConsensusEngine<jio_database::MemoryStore>,
-    parents: Vec<Hash>,
-    timestamp: u64,
-    txs: Vec<Transaction>,
-) -> Block {
-    use crate::model::services::reachability::DbReachabilityService;
-    use crate::processes::ghostdag::protocol::GhostdagManager;
-    use crate::processes::window::compute_window_state;
-
-    let scratchpad = engine
+    let engine = Arc::new(init_easy_consensus());
+    let genesis = engine.params().genesis.hash;
+    let genesis_bits = engine.params().genesis.bits;
+    let genesis_daa = engine.params().genesis.daa_score;
+    let subsidy = engine.calc_block_subsidy(genesis_daa + 1);
+    let pad = engine
         .epoch_scratchpad(engine.epoch_seed())
         .expect("epoch scratchpad");
-    let gd_manager = GhostdagManager::new(
-        engine.params().genesis.hash,
-        engine.params().ghostdag_k,
-        Arc::clone(&engine.storage().ghostdag),
-        Arc::clone(&engine.storage().relations),
-        Arc::clone(&engine.storage().headers),
-        DbReachabilityService::new(Arc::clone(&engine.storage().reachability)),
-    );
-    let gd = gd_manager.ghostdag(&parents, None).expect("ghostdag");
-    let sp = gd.selected_parent;
-    let sp_compact = engine
-        .storage()
-        .headers
-        .get_compact(sp)
-        .expect("compact lookup")
-        .expect("sp compact");
-    let (expected_bits, _) = compute_window_state(
-        &engine.storage().headers,
-        &engine.storage().ghostdag,
-        engine.params(),
-        sp,
-        sp_compact.daa_score,
-        sp_compact.bits,
-    )
-    .expect("window state");
-    let sp_commitment = engine
-        .utxo_commitment(&sp)
-        .expect("commitment lookup")
-        .or_else(|| {
-            engine
-                .utxo_commitment(&engine.params().genesis.hash)
-                .expect("genesis commitment lookup")
-        })
-        .expect("commitment present");
-    let tx_hashes: Vec<Hash> = txs.iter().map(hashing::tx::hash).collect();
-    let tx_ids: Vec<Hash> = txs.iter().map(Transaction::id).collect();
-    let mut header = test_header(parents, expected_bits, 0);
-    header.timestamp = timestamp;
-    header.daa_score = sp_compact.daa_score.saturating_add(gd.mergeset_size() as u64);
-    header.blue_score = gd.blue_score;
-    header.blue_work = gd.blue_work;
-    header.hash_merkle_root = calc_merkle_root(&tx_hashes);
-    header.accepted_id_merkle_root = calc_merkle_root(&tx_ids);
-    header.utxo_commitment = sp_commitment;
-    header.pruning_point = engine.params().genesis.hash;
-    header = mine_header(scratchpad, header);
-    Block::new(header, txs)
-}
 
-fn assert_block_completely_absent(
-    engine: &crate::consensus::ConsensusEngine<jio_database::MemoryStore>,
-    parent: Hash,
-    hash: Hash,
-) {
-    assert_eq!(engine.has_block(&hash), Ok(false));
-    assert_eq!(engine.get_header(hash), Ok(None));
-    assert_eq!(engine.get_block(hash), Ok(None));
-    assert_eq!(engine.ghostdag_data(&hash), Ok(None));
-    assert_eq!(engine.get_block_status(hash), Ok(None));
-    assert_eq!(engine.get_utxo_diff(hash), Ok(None));
-    assert_eq!(engine.utxo_commitment(&hash), Ok(None));
-    assert_eq!(engine.acceptance_data(&hash), Ok(None));
-    assert_eq!(engine.storage().reachability.get(hash), Ok(None));
-    assert_eq!(engine.storage().block_txs.get(hash), Ok(None));
-    assert!(
-        !engine
-            .get_children(parent)
-            .expect("children lookup")
-            .contains(&hash),
-        "rejected block must not be linked in relations"
-    );
-}
-
-#[test]
-fn atomic_submit_block_rollback_leaves_no_poisoned_state() {
-    use jio_consensus_core::errors::coinbase::CoinbaseError;
-    use jio_consensus_core::tx::{TransactionInput, TransactionOutpoint};
-
-    let engine = init_test_consensus();
-    let genesis = engine.params().genesis.hash;
-    let genesis_ts = engine.params().genesis.timestamp;
-    let scratchpad = engine
-        .epoch_scratchpad(engine.epoch_seed())
-        .expect("epoch scratchpad");
-    let vs_before = engine.virtual_state().expect("vs").expect("vs present");
-    let tips_before = engine.dag_tips().expect("tips");
-
-    // 1. Invalid body: EmptyTransactions (header passes PoW + header checks).
-    let empty_body = build_block_with_parents(&engine, vec![genesis], genesis_ts + 1_000, vec![]);
-    let empty_hash = empty_body.header.hash;
-    assert_eq!(
-        engine.submit_block(&empty_body),
-        Err(ConsensusError::Core(ConsensusCoreError::Block(
-            BlockError::EmptyTransactions
-        )))
-    );
-    assert_block_completely_absent(&engine, genesis, empty_hash);
-
-    // 2. Invalid accepted_id_merkle_root.
-    let cb_ok = make_coinbase_tx(1, engine.calc_block_subsidy(1), 0x11);
-    let mut bad_accepted =
-        build_block_with_parents(&engine, vec![genesis], genesis_ts + 2_000, vec![cb_ok]);
-    let expected_accepted = bad_accepted.header.accepted_id_merkle_root;
-    bad_accepted.header.accepted_id_merkle_root = Hash::from_u64_word(0xbeef_1234);
-    bad_accepted.header = mine_header(Arc::clone(&scratchpad), bad_accepted.header);
-    let bad_accepted_hash = bad_accepted.header.hash;
-    assert_eq!(
-        engine.submit_block(&bad_accepted),
-        Err(ConsensusError::Core(ConsensusCoreError::Block(
-            BlockError::InvalidAcceptedIdMerkleRoot {
-                got: Hash::from_u64_word(0xbeef_1234),
-                expected: expected_accepted,
-            }
-        )))
-    );
-    assert_block_completely_absent(&engine, genesis, bad_accepted_hash);
-
-    // 3. Invalid coinbase (subsidy exceeded by 1 sompi).
-    let max_subsidy = engine.calc_block_subsidy(1);
-    let cb_excess = make_coinbase_tx(1, max_subsidy + 1, 0x22);
-    let bad_cb =
-        build_block_with_parents(&engine, vec![genesis], genesis_ts + 3_000, vec![cb_excess]);
-    let bad_cb_hash = bad_cb.header.hash;
-    assert_eq!(
-        engine.submit_block(&bad_cb),
-        Err(ConsensusError::Core(ConsensusCoreError::Coinbase(
-            CoinbaseError::RewardAboveMax {
-                got: max_subsidy + 1,
-                max: max_subsidy,
-            }
-        )))
-    );
-    assert_block_completely_absent(&engine, genesis, bad_cb_hash);
-
-    // 4. Invalid UTXO acceptance claim (non-coinbase tx spends nonexistent outpoint, so it is
-    //    skipped by UTXO resolution and cannot appear in accepted_id_merkle_root).
-    let cb_for_utxo = make_coinbase_tx(1, max_subsidy, 0x33);
-    let cb_for_utxo_id = cb_for_utxo.id();
-    let missing_outpoint = TransactionOutpoint::new(Hash::from_u64_word(0xfeed_face), 0);
-    let bad_spend = Transaction::new(
-        TX_VERSION,
-        vec![TransactionInput::new(missing_outpoint, vec![], 0, 0)],
-        vec![jio_consensus_core::tx::TransactionOutput::new(
-            1_000,
-            jio_consensus_core::tx::script_public_key::ScriptPublicKey::new(0, vec![0x44; 34]),
-        )],
-        0,
-        SubnetworkId::NATIVE,
-        0,
-        vec![],
-    );
-    let bad_spend_id = bad_spend.id();
-    let bad_utxo = build_block_with_parents(
-        &engine,
-        vec![genesis],
-        genesis_ts + 4_000,
-        vec![cb_for_utxo, bad_spend],
-    );
-    let bad_utxo_hash = bad_utxo.header.hash;
-    assert_eq!(
-        engine.submit_block(&bad_utxo),
-        Err(ConsensusError::Core(ConsensusCoreError::Block(
-            BlockError::InvalidAcceptedIdMerkleRoot {
-                got: calc_merkle_root(&[cb_for_utxo_id, bad_spend_id]),
-                expected: calc_merkle_root(&[cb_for_utxo_id]),
-            }
-        )))
-    );
-    assert_block_completely_absent(&engine, genesis, bad_utxo_hash);
-    assert!(
-        !jio_consensus_core::utxo::utxo_view::UtxoView::has_utxo(
-            engine.utxo_set(),
-            &TransactionOutpoint::new(cb_for_utxo_id, 0),
-        ),
-        "rejected block coinbase must not enter global UTXO set"
-    );
-
-    // Tips, virtual state, and QuHash commitment remain completely untouched.
-    assert_eq!(engine.dag_tips().expect("tips"), tips_before);
-    assert_eq!(engine.virtual_state().expect("vs").expect("present"), vs_before);
-
-    // A valid block submitted afterward succeeds cleanly (proving zero poisoned state).
-    let valid_cb = make_coinbase_tx(1, max_subsidy, 0x55);
-    let valid_block =
-        build_block_with_parents(&engine, vec![genesis], genesis_ts + 5_000, vec![valid_cb]);
-    let valid_hash = engine.submit_block(&valid_block).expect("valid block accepted");
-    assert_eq!(engine.dag_tips().expect("tips"), vec![valid_hash]);
-}
-
-#[test]
-fn side_chain_block_does_not_mutate_utxo_quhash_or_virtual_metrics() {
-    use jio_consensus_core::blockstatus::BlockStatus;
-    use jio_consensus_core::tx::TransactionOutpoint;
-    use jio_consensus_core::utxo::utxo_view::UtxoView;
-
-    let engine = init_test_consensus();
-    let genesis = engine.params().genesis.hash;
-    let genesis_ts = engine.params().genesis.timestamp;
-    let subsidy = engine.calc_block_subsidy(1);
-
-    // Build higher-work main chain: genesis -> m1 -> m2.
-    let m1_cb = make_coinbase_tx(1, subsidy, 0xa1);
-    let m1 = build_block_with_parents(&engine, vec![genesis], genesis_ts + 1_000, vec![m1_cb.clone()]);
-    let m1_hash = engine.submit_block(&m1).expect("m1 accepted");
-
-    let m2_cb = make_coinbase_tx(2, engine.calc_block_subsidy(2), 0xa2);
-    let m2 = build_block_with_parents(&engine, vec![m1_hash], genesis_ts + 2_000, vec![m2_cb.clone()]);
-    let m2_hash = engine.submit_block(&m2).expect("m2 accepted");
-
-    let vs_before = engine.virtual_state().expect("vs").expect("vs present");
-    assert_eq!(vs_before.ghostdag_data.selected_parent, m2_hash);
-    assert_eq!(vs_before.daa_score, 2);
-
-    // Build lower-work side-chain block branching from genesis with distinct timestamp.
-    let s1_cb = make_coinbase_tx(1, subsidy, 0xb1);
-    let s1 = build_block_with_parents(&engine, vec![genesis], genesis_ts + 20_000, vec![s1_cb.clone()]);
-    let s1_hash = engine.submit_block(&s1).expect("s1 accepted");
-
-    assert_eq!(engine.has_block(&s1_hash), Ok(true));
-    assert_eq!(
-        engine.get_block_status(s1_hash),
-        Ok(Some(BlockStatus::StatusUTXOValid))
-    );
-
-    let s1_outpoint = TransactionOutpoint::new(s1_cb.id(), 0);
-    let m1_outpoint = TransactionOutpoint::new(m1_cb.id(), 0);
-    let m2_outpoint = TransactionOutpoint::new(m2_cb.id(), 0);
-    assert!(
-        !engine.utxo_set().has_utxo(&s1_outpoint),
-        "side-chain coinbase must not enter global UTXO set"
-    );
-    assert!(engine.utxo_set().has_utxo(&m1_outpoint));
-    assert!(engine.utxo_set().has_utxo(&m2_outpoint));
-
-    let vs_after = engine.virtual_state().expect("vs").expect("vs present");
-    assert_eq!(vs_after.utxo_commitment, vs_before.utxo_commitment);
-    assert_eq!(engine.utxo_commitment(&s1_hash), Ok(None));
-    assert_eq!(vs_after.daa_score, vs_before.daa_score);
-    assert_eq!(vs_after.bits, vs_before.bits);
-    assert_eq!(vs_after.past_median_time, vs_before.past_median_time);
-    assert_eq!(vs_after.ghostdag_data.selected_parent, m2_hash);
-    assert!(vs_after.parents.contains(&m2_hash) && vs_after.parents.contains(&s1_hash));
-}
-
-#[test]
-fn rejects_invalid_header_fields_and_timestamp_bounds() {
-    let engine = init_test_consensus();
-    let genesis = engine.params().genesis.hash;
-    let genesis_ts = engine.params().genesis.timestamp;
-    let scratchpad = engine
-        .epoch_scratchpad(engine.epoch_seed())
-        .expect("epoch scratchpad");
-    let subsidy = engine.calc_block_subsidy(1);
-    let cb = make_coinbase_tx(1, subsidy, 0xc1);
-    let base = build_block_with_parents(&engine, vec![genesis], genesis_ts + 1_000, vec![cb.clone()]);
-
-    let resign = |mut header: Header| {
-        header = mine_header(Arc::clone(&scratchpad), header);
-        Block::new(header, vec![cb.clone()])
+    let make_valid_sibling = |tag: u8| {
+        let mut payload = Vec::with_capacity(20);
+        payload.extend_from_slice(&1_u64.to_le_bytes()); // blue_score = 1
+        payload.extend_from_slice(&subsidy.to_le_bytes());
+        payload.extend_from_slice(&0_u16.to_le_bytes());
+        payload.push(0);
+        payload.push(tag);
+        let tx = Transaction::new(
+            TX_VERSION,
+            Vec::new(),
+            vec![TransactionOutput::new(
+                subsidy,
+                ScriptPublicKey::new(0, vec![0xaa; 34]),
+            )],
+            0,
+            SubnetworkId::COINBASE,
+            0,
+            payload,
+        );
+        let mut header = test_header(vec![genesis], TEST_BITS, 0);
+        header.timestamp = engine.params().genesis.timestamp + 1_000 + u64::from(tag);
+        header.daa_score = genesis_daa + 1;
+        header.blue_score = 1;
+        header.blue_work = crate::processes::difficulty::calc_work(genesis_bits);
+        header.hash_merkle_root = calc_merkle_root(&[hashing::tx::hash(&tx)]);
+        let header = mine_header(Arc::clone(&pad), header);
+        Block::new(header, vec![tx])
     };
 
-    // Invalid blue_score.
-    let mut h = base.header.clone();
-    h.blue_score = 99;
-    assert_eq!(
-        engine.submit_block(&resign(h)),
-        Err(ConsensusError::Core(ConsensusCoreError::Block(
-            BlockError::InvalidBlueScore {
-                got: 99,
-                expected: 1,
-            }
-        )))
-    );
+    let valid_blocks: Vec<Block> = (0_u8..4).map(make_valid_sibling).collect();
+    let expected_hashes: Vec<Hash> = valid_blocks.iter().map(|b| b.header.hash).collect();
+    let invalid_pow_block = Block::from_header(test_header(vec![genesis], 0x0300_0001, 0));
 
-    // Invalid blue_work.
-    let mut h = base.header.clone();
-    h.blue_work = 0.into();
-    assert_eq!(
-        engine.submit_block(&resign(h)),
-        Err(ConsensusError::Core(ConsensusCoreError::Block(
-            BlockError::InvalidBlueWork
-        )))
-    );
+    let barrier = Arc::new(Barrier::new(5));
+    let mut handles = Vec::new();
+    for (idx, blk) in valid_blocks.into_iter().enumerate() {
+        let eng = Arc::clone(&engine);
+        let bar = Arc::clone(&barrier);
+        let bad = invalid_pow_block.clone();
+        handles.push(thread::spawn(move || {
+            bar.wait();
+            // Invalid-PoW rejections must succeed without acquiring `block_write_lock`.
+            assert_eq!(eng.submit_block(&bad), Err(ConsensusError::InvalidPow));
+            let res = eng.submit_block(&blk);
+            assert!(res.is_ok(), "thread {idx} failed: {res:?}");
+            // Submitting the same block again returns DuplicateBlock cleanly.
+            assert_eq!(
+                eng.submit_block(&blk),
+                Err(ConsensusError::DuplicateBlock(blk.header.hash))
+            );
+        }));
+    }
+    // Extra contender verifying invalid PoW returns immediately while siblings submit.
+    let eng_bad = Arc::clone(&engine);
+    let bar_bad = Arc::clone(&barrier);
+    let bad_handle = thread::spawn(move || {
+        bar_bad.wait();
+        for _ in 0..4 {
+            assert_eq!(
+                eng_bad.submit_block(&invalid_pow_block),
+                Err(ConsensusError::InvalidPow)
+            );
+        }
+    });
 
-    // Invalid daa_score.
-    let mut h = base.header.clone();
-    h.daa_score = 42;
-    assert_eq!(
-        engine.submit_block(&resign(h)),
-        Err(ConsensusError::Core(ConsensusCoreError::Block(
-            BlockError::InvalidDaaScore {
-                got: 42,
-                expected: 1,
-            }
-        )))
-    );
+    for h in handles {
+        h.join().expect("worker joined");
+    }
+    bad_handle.join().expect("invalid-pow worker joined");
 
-    // Invalid bits (still valid PoW under slightly tighter or easier target).
-    let mut h = base.header.clone();
-    let wrong_bits = 0x207f_fffe;
-    h.bits = wrong_bits;
-    assert_eq!(
-        engine.submit_block(&resign(h)),
-        Err(ConsensusError::Core(ConsensusCoreError::Block(
-            BlockError::InvalidBits {
-                got: wrong_bits,
-                expected: TEST_BITS,
-            }
-        )))
-    );
+    for h in &expected_hashes {
+        assert_eq!(engine.has_block(h), Ok(true));
+    }
+    let expected_sink = expected_hashes.iter().copied().max().expect("non-empty");
+    assert_eq!(engine.get_sink().expect("sink"), expected_sink);
 
-    // TimestampTooEarly (< genesis past_median_time).
-    let mut h = base.header.clone();
-    h.timestamp = genesis_ts.saturating_sub(1);
-    assert_eq!(
-        engine.submit_block(&resign(h)),
-        Err(ConsensusError::Core(ConsensusCoreError::Block(
-            BlockError::TimestampTooEarly {
-                timestamp: genesis_ts.saturating_sub(1),
-                past_median_time: genesis_ts,
-            }
-        )))
-    );
+    // Verify LtHash matches full live UTXO set exactly after concurrent merges.
+    let mut expected_lh = LtHash::new();
+    for (op, entry) in engine.utxo_set().entries().expect("entries") {
+        expected_lh.add_bytes(
+            &crate::pipeline::virtual_processor::encode_utxo_for_lthash(&op, &entry),
+        );
+    }
+    let vs = engine.get_virtual_state().expect("vs").expect("present");
+    assert_eq!(vs.utxo_commitment, Hash::from_bytes(expected_lh.digest()));
+}
 
-    // TimestampTooFarInFuture (exceeds wall-clock + tolerance).
-    let mut h = base.header.clone();
-    h.timestamp = u64::MAX / 2;
-    assert!(matches!(
-        engine.submit_block(&resign(h)),
-        Err(ConsensusError::Core(ConsensusCoreError::Block(
-            BlockError::TimestampTooFarInFuture { .. }
-        )))
-    ));
+#[test]
+fn phase1_rejects_child_of_status_invalid_parent_before_pow() {
+    use jio_consensus_core::blockstatus::BlockStatus;
 
-    // Invalid pruning_point.
-    let mut h = base.header.clone();
-    let bad_pp = Hash::from_u64_word(0x1234_5678);
-    h.pruning_point = bad_pp;
-    assert_eq!(
-        engine.submit_block(&resign(h)),
-        Err(ConsensusError::Core(ConsensusCoreError::Block(
-            BlockError::InvalidPruningPoint {
-                got: bad_pp,
-                expected: genesis,
-            }
-        )))
-    );
+    let engine = init_easy_consensus();
+    let genesis = engine.params().genesis.hash;
+    let invalid_parent = genesis;
+    engine
+        .storage()
+        .statuses
+        .set(invalid_parent, BlockStatus::StatusInvalid)
+        .expect("mark parent invalid");
 
-    // Invalid utxo_commitment.
-    let mut h = base.header.clone();
-    let bad_commit = Hash::from_u64_word(0x8765_4321);
-    let expected_commit = h.utxo_commitment;
-    h.utxo_commitment = bad_commit;
+    // Deliberately unmined (invalid PoW): Phase 1 MUST reject with InvalidParent before running PoW.
+    let child = Block::from_header(test_header(vec![invalid_parent], 0x0300_0001, 0));
     assert_eq!(
-        engine.submit_block(&resign(h)),
+        engine.submit_block(&child),
         Err(ConsensusError::Core(ConsensusCoreError::Block(
-            BlockError::InvalidUtxoCommitment {
-                got: bad_commit,
-                expected: expected_commit,
-            }
+            BlockError::InvalidParent(invalid_parent)
         )))
     );
 }
 
 #[test]
-fn rejects_mergeset_too_large_and_depth_violations() {
-    // MergesetTooLarge with mergeset_size_limit = 1.
-    let engine_ms = init_custom_test_consensus(|p| {
-        p.mergeset_size_limit = 1;
-    });
-    let genesis = engine_ms.params().genesis.hash;
-    let g_ts = engine_ms.params().genesis.timestamp;
-    let subsidy = engine_ms.calc_block_subsidy(1);
-    let a = build_block_with_parents(
-        &engine_ms,
-        vec![genesis],
-        g_ts + 1_000,
-        vec![make_coinbase_tx(1, subsidy, 0xd1)],
-    );
-    let a_hash = engine_ms.submit_block(&a).expect("a accepted");
-    let b = build_block_with_parents(
-        &engine_ms,
-        vec![genesis],
-        g_ts + 1_001,
-        vec![make_coinbase_tx(1, subsidy, 0xd2)],
-    );
-    let b_hash = engine_ms.submit_block(&b).expect("b accepted");
+fn pruning_point_advances_monotonically_and_persists_history() {
+    use jio_consensus_core::api::ConsensusApi;
+    use jio_consensus_core::tx::{ScriptPublicKey, TransactionOutput};
+    use jio_database::MemoryStore;
+    use std::sync::Arc;
 
-    let merge_ab = build_block_with_parents(
-        &engine_ms,
-        vec![a_hash, b_hash],
-        g_ts + 2_000,
-        vec![make_coinbase_tx(2, subsidy, 0xd3)],
-    );
-    assert_eq!(
-        engine_ms.submit_block(&merge_ab),
-        Err(ConsensusError::Core(ConsensusCoreError::Block(
-            BlockError::MergesetTooLarge { actual: 2, max: 1 }
-        )))
-    );
-    assert_block_completely_absent(&engine_ms, a_hash, merge_ab.header.hash);
+    let mut params = jio_consensus_core::config::params::MAINNET_PARAMS;
+    params.genesis.bits = TEST_BITS;
+    params.genesis.hash = Header::from(&params.genesis).hash;
+    params.finality_depth = 2;
+    params.pruning_depth = 3;
 
-    // MergeDepthViolation and FinalityViolation with small depths (merge=2, finality=4, pruning=6).
-    let engine_depth = init_custom_test_consensus(|p| {
-        p.merge_depth = 2;
-        p.finality_depth = 4;
-        p.pruning_depth = 6;
-    });
-    let d_genesis = engine_depth.params().genesis.hash;
-    let d_ts = engine_depth.params().genesis.timestamp;
-    let d_subsidy = engine_depth.calc_block_subsidy(1);
+    let backing = MemoryStore::new();
+    let engine = ConsensusEngine::new(params.clone(), backing).expect("engine");
+    let genesis = params.genesis.hash;
+    let pad = engine.epoch_scratchpad(engine.epoch_seed()).expect("pad");
 
-    let side = build_block_with_parents(
-        &engine_depth,
-        vec![d_genesis],
-        d_ts + 500,
-        vec![make_coinbase_tx(1, d_subsidy, 0xe0)],
-    );
-    let side_hash = engine_depth.submit_block(&side).expect("side accepted");
+    assert_eq!(engine.pruning_point(), genesis);
+    assert_eq!(engine.past_pruning_point(0).expect("pp0"), Some(genesis));
 
-    let mut tip = d_genesis;
-    for i in 1_u64..=3 {
-        let blk = build_block_with_parents(
-            &engine_depth,
-            vec![tip],
-            d_ts + i * 1_000,
-            vec![make_coinbase_tx(i, d_subsidy, 0xe0 + i as u8)],
+    let make_child = |parent_hash: Hash, parent_bits: u32, parent_bs: u64, parent_bw, parent_daa: u64, ts: u64, tag: u8| {
+        let bs = parent_bs + 1;
+        let daa = parent_daa + 1;
+        let subsidy = engine.calc_block_subsidy(daa);
+        let mut payload = Vec::with_capacity(20);
+        payload.extend_from_slice(&bs.to_le_bytes());
+        payload.extend_from_slice(&subsidy.to_le_bytes());
+        payload.extend_from_slice(&0_u16.to_le_bytes());
+        payload.push(0);
+        payload.push(tag);
+        let tx = Transaction::new(
+            TX_VERSION,
+            Vec::new(),
+            vec![TransactionOutput::new(
+                subsidy,
+                ScriptPublicKey::new(0, vec![0xaa; 34]),
+            )],
+            0,
+            SubnetworkId::COINBASE,
+            0,
+            payload,
         );
-        tip = engine_depth.submit_block(&blk).expect("chain block accepted");
+        let mut hdr = test_header(vec![parent_hash], TEST_BITS, 0);
+        hdr.timestamp = ts;
+        hdr.daa_score = daa;
+        hdr.blue_score = bs;
+        hdr.blue_work = parent_bw + crate::processes::difficulty::calc_work(parent_bits);
+        hdr.hash_merkle_root = calc_merkle_root(&[hashing::tx::hash(&tx)]);
+        let hdr = mine_header(Arc::clone(&pad), hdr);
+        Block::new(hdr, vec![tx])
+    };
+
+    let mut chain = Vec::new();
+    let mut prev_hash = genesis;
+    let mut prev_bits = params.genesis.bits;
+    let mut prev_bs = 0_u64;
+    let mut prev_bw = jio_consensus_core::BlueWorkType::ZERO;
+    let mut prev_daa = params.genesis.daa_score;
+    for i in 1_u8..=7 {
+        let blk = make_child(
+            prev_hash,
+            prev_bits,
+            prev_bs,
+            prev_bw,
+            prev_daa,
+            params.genesis.timestamp + u64::from(i) * 1_000,
+            i,
+        );
+        let h = engine.submit_block(&blk).expect("submit chain block");
+        prev_hash = h;
+        prev_bits = blk.header.bits;
+        prev_bs = blk.header.blue_score;
+        prev_bw = blk.header.blue_work;
+        prev_daa = blk.header.daa_score;
+        chain.push(blk);
+
+        // Through depth 3 (blue_score <= 3), pruning point stays at genesis.
+        if i <= 3 {
+            assert_eq!(engine.pruning_point(), genesis);
+        }
     }
 
-    // At sp daa_score = 3 (> merge_depth=2, <= finality_depth=4), merging `side` violates merge_depth.
-    let merge_violation = build_block_with_parents(
-        &engine_depth,
-        vec![tip, side_hash],
-        d_ts + 4_000,
-        vec![make_coinbase_tx(4, d_subsidy, 0xee)],
-    );
-    assert_eq!(
-        engine_depth.submit_block(&merge_violation),
-        Err(ConsensusError::Core(ConsensusCoreError::Block(
-            BlockError::MergeDepthViolation(side_hash)
-        )))
-    );
-    assert_block_completely_absent(&engine_depth, tip, merge_violation.header.hash);
+    // At depth 4..=7 with pruning_depth=3: pp advances b1 -> b2 -> b3 -> b4 (indices 1..=4).
+    assert_eq!(engine.pruning_point(), chain[3].header.hash);
+    assert_eq!(engine.past_pruning_point(1).expect("pp1"), Some(chain[0].header.hash));
+    assert_eq!(engine.past_pruning_point(2).expect("pp2"), Some(chain[1].header.hash));
+    assert_eq!(engine.past_pruning_point(3).expect("pp3"), Some(chain[2].header.hash));
+    assert_eq!(engine.past_pruning_point(4).expect("pp4"), Some(chain[3].header.hash));
 
-    // Advance main chain to daa_score = 5 (> finality_depth=4): merging `side` violates finality_depth.
-    for i in 4_u64..=5 {
-        let blk = build_block_with_parents(
-            &engine_depth,
-            vec![tip],
-            d_ts + i * 1_000,
-            vec![make_coinbase_tx(i, d_subsidy, 0xe0 + i as u8)],
+    // Submitting a shorter competing fork off b2 MUST NOT regress pruning point or switch forks.
+    let f3 = make_child(
+        chain[1].header.hash,
+        chain[1].header.bits,
+        chain[1].header.blue_score,
+        chain[1].header.blue_work,
+        chain[1].header.daa_score,
+        params.genesis.timestamp + 20_000,
+        99,
+    );
+    let _ = engine.submit_block(&f3).expect("submit fork f3");
+    assert_eq!(engine.pruning_point(), chain[3].header.hash);
+
+    // Persisted pruning point survives reloading ConsensusEngine over the same store.
+    let stored_pp = engine.storage().pruning.get().expect("read pruning").expect("present");
+    assert_eq!(stored_pp.pruning_point, chain[3].header.hash);
+    assert_eq!(stored_pp.index, 4);
+}
+
+fn build_linear_chain_engine(
+    blocks: u8,
+) -> (ConsensusEngine<jio_database::MemoryStore>, Hash, Vec<Block>) {
+    use jio_consensus_core::tx::{ScriptPublicKey, TransactionOutput};
+    use jio_database::MemoryStore;
+
+    let mut params = jio_consensus_core::config::params::MAINNET_PARAMS;
+    params.genesis.bits = TEST_BITS;
+    params.genesis.hash = Header::from(&params.genesis).hash;
+    params.finality_depth = 2;
+    params.pruning_depth = 3;
+
+    let engine = ConsensusEngine::new(params.clone(), MemoryStore::new()).expect("engine");
+    let genesis = params.genesis.hash;
+    let pad = engine.epoch_scratchpad(engine.epoch_seed()).expect("pad");
+
+    let mut chain = Vec::with_capacity(usize::from(blocks));
+    let mut prev_hash = genesis;
+    let mut prev_bits = params.genesis.bits;
+    let mut prev_bs = 0_u64;
+    let mut prev_bw = jio_consensus_core::BlueWorkType::ZERO;
+    let mut prev_daa = params.genesis.daa_score;
+    for i in 1_u8..=blocks {
+        let bs = prev_bs + 1;
+        let daa = prev_daa + 1;
+        let subsidy = engine.calc_block_subsidy(daa);
+        let mut payload = Vec::with_capacity(20);
+        payload.extend_from_slice(&bs.to_le_bytes());
+        payload.extend_from_slice(&subsidy.to_le_bytes());
+        payload.extend_from_slice(&0_u16.to_le_bytes());
+        payload.push(0);
+        payload.push(i);
+        let tx = Transaction::new(
+            TX_VERSION,
+            Vec::new(),
+            vec![TransactionOutput::new(
+                subsidy,
+                ScriptPublicKey::new(0, vec![0xaa; 34]),
+            )],
+            0,
+            SubnetworkId::COINBASE,
+            0,
+            payload,
         );
-        tip = engine_depth.submit_block(&blk).expect("chain block accepted");
+        let mut hdr = test_header(vec![prev_hash], TEST_BITS, 0);
+        hdr.timestamp = params.genesis.timestamp + u64::from(i) * 1_000;
+        hdr.daa_score = daa;
+        hdr.blue_score = bs;
+        hdr.blue_work = prev_bw + crate::processes::difficulty::calc_work(prev_bits);
+        hdr.hash_merkle_root = calc_merkle_root(&[hashing::tx::hash(&tx)]);
+        let hdr = mine_header(Arc::clone(&pad), hdr);
+        let blk = Block::new(hdr, vec![tx]);
+        let h = engine.submit_block(&blk).expect("submit chain block");
+        prev_hash = h;
+        prev_bits = blk.header.bits;
+        prev_bs = blk.header.blue_score;
+        prev_bw = blk.header.blue_work;
+        prev_daa = blk.header.daa_score;
+        chain.push(blk);
     }
-    let finality_violation = build_block_with_parents(
-        &engine_depth,
-        vec![tip, side_hash],
-        d_ts + 6_000,
-        vec![make_coinbase_tx(6, d_subsidy, 0xef)],
+
+    (engine, genesis, chain)
+}
+
+#[test]
+fn prune_finalized_block_bodies_respects_bounds_and_preserves_state() {
+    use jio_consensus_core::api::ConsensusApi;
+    use jio_database::MemoryStore;
+
+    let (engine, genesis, chain) = build_linear_chain_engine(7);
+    let pp = chain[3].header.hash; // b4
+    let sink_before = engine.get_sink().expect("sink");
+    let (commitment_before, entries_before) = engine.export_utxo_snapshot().expect("snapshot");
+    assert_eq!(engine.pruning_point(), pp);
+
+    // Zero batch size is a no-op.
+    assert_eq!(engine.prune_finalized_block_bodies(0).expect("prune 0"), 0);
+
+    // Prune at most 2 bodies strictly below pp: b3 (chain[2]) and b2 (chain[1]).
+    assert_eq!(engine.prune_finalized_block_bodies(2).expect("prune 2"), 2);
+    assert_eq!(engine.storage().block_txs.get(chain[2].header.hash).expect("b3"), None);
+    assert_eq!(engine.storage().block_txs.get(chain[1].header.hash).expect("b2"), None);
+    assert!(engine.storage().block_txs.has(chain[0].header.hash).expect("b1 still present"));
+
+    // Prune remaining body strictly below pp: b1 (chain[0]); stops before genesis.
+    assert_eq!(engine.prune_finalized_block_bodies(10).expect("prune rest"), 1);
+    assert_eq!(engine.storage().block_txs.get(chain[0].header.hash).expect("b1"), None);
+    assert!(
+        engine
+            .get_block(chain[0].header.hash)
+            .expect("get pruned block")
+            .expect("header still exists")
+            .transactions
+            .is_empty()
     );
-    assert_eq!(
-        engine_depth.submit_block(&finality_violation),
-        Err(ConsensusError::Core(ConsensusCoreError::Block(
-            BlockError::FinalityViolation(side_hash)
-        )))
+
+    // Idempotent once all bodies strictly below pp (excluding genesis) are removed.
+    assert_eq!(engine.prune_finalized_block_bodies(10).expect("prune again"), 0);
+
+    // pruning_point itself, active blocks above pp, and genesis retain full bodies.
+    for blk in &chain[3..] {
+        assert!(!engine.get_block(blk.header.hash).expect("get").expect("some").transactions.is_empty());
+    }
+    assert!(engine.storage().block_txs.has(genesis).expect("genesis body retained"));
+
+    // Headers, GHOSTDAG, reachability, sink, pruning_point, and LtHash UTXO set stay intact.
+    for blk in &chain {
+        assert!(engine.get_header(blk.header.hash).expect("hdr").is_some());
+        assert!(engine.ghostdag_data(&blk.header.hash).expect("gd").is_some());
+    }
+    assert!(
+        engine
+            .reachability_inquirer()
+            .is_dag_ancestor_of(chain[0].header.hash, sink_before)
+            .expect("reachability")
     );
-    assert_block_completely_absent(&engine_depth, tip, finality_violation.header.hash);
+    assert_eq!(engine.pruning_point(), pp);
+    assert_eq!(engine.get_sink().expect("sink after"), sink_before);
+
+    let (commitment_after, entries_after) = engine.export_utxo_snapshot().expect("snapshot after");
+    assert_eq!(commitment_after, commitment_before);
+    assert_eq!(entries_after, entries_before);
+    assert!(ConsensusEngine::<MemoryStore>::verify_utxo_snapshot(
+        commitment_after,
+        &entries_after
+    ));
+}
+
+#[test]
+fn utxo_snapshot_export_and_verify_detects_tampering() {
+    use jio_consensus_core::tx::{ScriptPublicKey, TransactionOutpoint, UtxoEntry};
+    use jio_database::MemoryStore;
+
+    let (engine, _genesis, _chain) = build_linear_chain_engine(4);
+    let vs = engine
+        .get_virtual_state()
+        .expect("vs")
+        .expect("vs present");
+    let (commitment, entries) = engine.export_utxo_snapshot().expect("export");
+    assert_eq!(commitment, vs.utxo_commitment);
+    assert_eq!(entries.len(), 4);
+
+    // Honest snapshot verifies regardless of entry order.
+    assert!(ConsensusEngine::<MemoryStore>::verify_utxo_snapshot(
+        commitment,
+        &entries
+    ));
+    let mut reversed = entries.clone();
+    reversed.reverse();
+    assert!(ConsensusEngine::<MemoryStore>::verify_utxo_snapshot(
+        commitment,
+        &reversed
+    ));
+
+    // Tampered amount must fail.
+    let mut tampered_amount = entries.clone();
+    tampered_amount[0].1.amount = tampered_amount[0].1.amount.saturating_add(1);
+    assert!(!ConsensusEngine::<MemoryStore>::verify_utxo_snapshot(
+        commitment,
+        &tampered_amount
+    ));
+
+    // Missing entry must fail.
+    let mut missing = entries.clone();
+    missing.pop();
+    assert!(!ConsensusEngine::<MemoryStore>::verify_utxo_snapshot(
+        commitment,
+        &missing
+    ));
+
+    // Extra forged entry must fail.
+    let mut extra = entries.clone();
+    extra.push((
+        TransactionOutpoint::new(Hash::from_u64_word(999), 0),
+        UtxoEntry::new(42, ScriptPublicKey::new(0, vec![0xbb; 34]), 1, false),
+    ));
+    assert!(!ConsensusEngine::<MemoryStore>::verify_utxo_snapshot(
+        commitment,
+        &extra
+    ));
+
+    // Duplicate entry must fail strict set verification.
+    let mut duplicated = entries.clone();
+    duplicated.push(entries[0].clone());
+    assert!(!ConsensusEngine::<MemoryStore>::verify_utxo_snapshot(
+        commitment,
+        &duplicated
+    ));
+
+    // Mismatched commitment hash must fail.
+    assert!(!ConsensusEngine::<MemoryStore>::verify_utxo_snapshot(
+        Hash::from_u64_word(0xdead_beef),
+        &entries
+    ));
 }

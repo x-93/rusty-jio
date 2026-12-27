@@ -5,19 +5,25 @@ on:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
-  packages: write
+permissions: {}
+
+concurrency:
+  group: publish-flux-image-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Download source archive
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSL \
+          curl --proto '=https' --tlsv1.2 -fsSL \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" \
@@ -25,22 +31,30 @@ jobs:
           mkdir source
           tar -xzf source.tar.gz -C source --strip-components=1
 
+      - name: Compute image metadata
+        id: meta
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          OWNER_LOWER="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          echo "owner=${OWNER_LOWER}" >> "${GITHUB_OUTPUT}"
+
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@184bdaa0721073962dff0199f1fb9940f07167d1 # v3.5.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish node image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: source
           file: source/deploy.dockerfile
           push: true
           tags: |
-            ghcr.io/${{ github.repository_owner }}/jiopad-node:latest
-            ghcr.io/${{ github.repository_owner }}/jiopad-node:${{ github.sha }}
+            ghcr.io/${{ steps.meta.outputs.owner }}/jiopad-node:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/jiopad-node:${{ github.sha }}

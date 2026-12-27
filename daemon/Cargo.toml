@@ -30,6 +30,7 @@ jio-rpc-core.workspace = true
 jio-rpc-service.workspace = true
 jio-tower.workspace = true
 jio-utxoindex.workspace = true
+jio-utils.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

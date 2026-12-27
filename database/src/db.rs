@@ -28,6 +28,13 @@ impl WriteBatch {
         Self { ops: Vec::new() }
     }
 
+    /// Creates an empty [`WriteBatch`] with pre-allocated capacity for `capacity` operations.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            ops: Vec::with_capacity(capacity),
+        }
+    }
+
     /// Queues a key/value insertion.
     pub fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
         self.ops.push(BatchOp::Put(key, value));
@@ -127,8 +134,12 @@ impl KeyValueStore for MemoryStore {
     }
 
     fn write_batch(&self, batch: WriteBatch) -> Result<(), DbError> {
+        let ops = batch.into_ops();
+        if ops.is_empty() {
+            return Ok(());
+        }
         let mut guard = self.entries.write().map_err(|_| DbError::LockPoisoned)?;
-        for op in batch.into_ops() {
+        for op in ops {
             match op {
                 BatchOp::Put(k, v) => {
                     guard.insert(k, v);

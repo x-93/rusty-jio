@@ -12,6 +12,6 @@ pub mod set_access;
 pub mod utils;
 pub mod writer;
 
-pub use db::{KeyValueStore, MemoryStore};
+pub use db::{BatchOp, KeyValueStore, MemoryStore, WriteBatch};
 pub use disk::DiskStore;
 pub use errors::DbError;

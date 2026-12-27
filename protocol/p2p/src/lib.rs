@@ -72,4 +72,83 @@ mod tests {
         let _ = perform_initiator_handshake(&mut client, &local);
         server.join().unwrap();
     }
+
+    #[test]
+    fn handshake_rejects_oversized_frame() {
+        use std::io::Write;
+        use crate::common::MAX_HANDSHAKE_FRAME_BYTES;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let local = sample_version("jio-devnet", ProtocolVersion::V6);
+            let err = perform_responder_handshake(&mut stream, &local).unwrap_err();
+            assert!(matches!(err, P2pError::FrameTooLarge(n) if n == MAX_HANDSHAKE_FRAME_BYTES + 1));
+        });
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let oversized_len = ((MAX_HANDSHAKE_FRAME_BYTES + 1) as u32).to_le_bytes();
+        client.write_all(&oversized_len).unwrap();
+        client.flush().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn hub_broadcast_delivers_frame_over_loopback_tcp() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use jio_hashes::Hash;
+        use crate::core::adaptor::P2pAdaptor;
+        use crate::core::hub::Hub;
+        use crate::core::router::MessageHandler;
+
+        struct EchoPing;
+        impl MessageHandler for EchoPing {
+            fn handle(&self, msg: P2pMessage) -> Result<Vec<P2pMessage>, P2pError> {
+                match msg {
+                    P2pMessage::Ping { nonce } => Ok(vec![P2pMessage::Pong { nonce }]),
+                    _ => Ok(Vec::new()),
+                }
+            }
+        }
+
+        let hub = Arc::new(Hub::new(16));
+        let local = sample_version("jio-devnet", ProtocolVersion::V6);
+        let adaptor = P2pAdaptor::new(Arc::clone(&hub), local.clone());
+        let addr = adaptor
+            .bind_and_listen("127.0.0.1:0".parse().unwrap(), |_| EchoPing)
+            .unwrap();
+
+        let mut peer_a = std::net::TcpStream::connect(addr).unwrap();
+        peer_a.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        perform_initiator_handshake(&mut peer_a, &local).unwrap();
+
+        let mut peer_b = std::net::TcpStream::connect(addr).unwrap();
+        peer_b.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        perform_initiator_handshake(&mut peer_b, &local).unwrap();
+
+        // Wait until both peers are registered in Hub.
+        for _ in 0..40 {
+            if hub.peer_count() == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(hub.peer_count(), 2);
+
+        let expected = Hash::from_u64_word(77);
+        let sent = hub.broadcast(&P2pMessage::InvRelayBlock { hash: expected }, None);
+        assert_eq!(sent, 2);
+
+        assert!(matches!(
+            read_frame(&mut peer_a).unwrap(),
+            P2pMessage::InvRelayBlock { hash } if hash == expected
+        ));
+        assert!(matches!(
+            read_frame(&mut peer_b).unwrap(),
+            P2pMessage::InvRelayBlock { hash } if hash == expected
+        ));
+
+        adaptor.stop();
+    }
 }

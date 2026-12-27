@@ -3,13 +3,12 @@ use std::sync::Arc;
 use jio_consensus_core::{
     BlockHashMap, BlueWorkType, HashMapCustomHasher,
     blockhash::{self, BlockHashExtensions, BlockHashes},
-    errors::{consensus::ConsensusCoreError, traversal::TraversalError},
 };
+use jio_database::errors::DbError;
 use jio_hashes::Hash;
 use jio_utils::refs::Refs;
 
 use crate::{
-    errors::ConsensusError,
     model::{
         services::reachability::ReachabilityService,
         stores::{
@@ -84,7 +83,7 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
     pub fn find_selected_parent(
         &self,
         parents: impl IntoIterator<Item = Hash>,
-    ) -> Result<Hash, ConsensusError> {
+    ) -> Result<Hash, DbError> {
         let mut best: Option<SortableBlock> = None;
         for parent in parents {
             let candidate = SortableBlock {
@@ -96,7 +95,7 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
             }
         }
         best.map(|b| b.hash)
-            .ok_or_else(|| ConsensusCoreError::MissingParents.into())
+            .ok_or_else(|| DbError::Backend("cannot select parent from empty list".to_string()))
     }
 
     /// Runs the GHOSTDAG protocol and calculates the block GhostdagData by the given parents.
@@ -117,13 +116,11 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
     ///    blues_anticone_sizes.
     ///
     /// For further details see the article https://eprint.iacr.org/2018/104.pdf
-    pub fn ghostdag(
-        &self,
-        parents: &[Hash],
-        mergeset_size_limit: Option<u64>,
-    ) -> Result<GhostdagData, ConsensusError> {
+    pub fn ghostdag(&self, parents: &[Hash]) -> Result<GhostdagData, DbError> {
         if parents.is_empty() {
-            return Err(ConsensusCoreError::MissingParents.into());
+            return Err(DbError::Backend(
+                "genesis must be added via a call to init".to_string(),
+            ));
         }
 
         // Run the GHOSTDAG parent selection algorithm
@@ -131,11 +128,8 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
         // Initialize new GHOSTDAG block data with the selected parent
         let mut new_block_data = GhostdagData::new_with_selected_parent(selected_parent, self.k);
         // Get the mergeset in consensus-agreed topological order (topological here means forward in time from blocks to children)
-        let ordered_mergeset = self.ordered_mergeset_without_selected_parent(
-            selected_parent,
-            parents,
-            mergeset_size_limit,
-        )?;
+        let ordered_mergeset =
+            self.ordered_mergeset_without_selected_parent(selected_parent, parents)?;
 
         for blue_candidate in ordered_mergeset.iter().copied() {
             let coloring = self.check_blue_candidate(&new_block_data, blue_candidate)?;
@@ -153,22 +147,15 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
             .get_blue_score(selected_parent)?
             .saturating_add(new_block_data.mergeset_blues.len() as u64);
 
-        let mut added_blue_work = BlueWorkType::from(0_u64);
+        let mut added_blue_work = BlueWorkType::ZERO;
         for &hash in new_block_data.mergeset_blues.iter() {
             if !hash.is_origin() {
-                let bits = self.headers_store.get_bits(hash)?;
-                let (sum, overflow) = added_blue_work.overflowing_add(calc_work(bits));
-                added_blue_work = if overflow { BlueWorkType::MAX } else { sum };
+                added_blue_work =
+                    added_blue_work + calc_work(self.headers_store.get_bits(hash)?);
             }
         }
 
-        let sp_work = self.ghostdag_store.get_blue_work(selected_parent)?;
-        let (blue_work, overflow) = sp_work.overflowing_add(added_blue_work);
-        let blue_work = if overflow {
-            BlueWorkType::MAX
-        } else {
-            blue_work
-        };
+        let blue_work = self.ghostdag_store.get_blue_work(selected_parent)? + added_blue_work;
         new_block_data.finalize_score_and_work(blue_score, blue_work);
 
         Ok(new_block_data)
@@ -181,7 +168,7 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
         blue_candidate: Hash,
         candidate_blues_anticone_sizes: &mut BlockHashMap<KType>,
         candidate_blue_anticone_size: &mut KType,
-    ) -> Result<ColoringState, ConsensusError> {
+    ) -> Result<ColoringState, DbError> {
         // If blue_candidate is in the future of chain_block, it means
         // that all remaining blues are in the past of chain_block and thus
         // in the past of blue_candidate. In this case we know for sure that
@@ -195,7 +182,7 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
         if let Some(hash) = chain_block.hash
             && self
                 .reachability_service
-                .is_dag_ancestor_of(hash, blue_candidate)?
+                .is_dag_ancestor_of(hash, blue_candidate)
         {
             return Ok(ColoringState::Blue);
         }
@@ -204,7 +191,7 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
             // Skip blocks that exist in the past of blue_candidate.
             if self
                 .reachability_service
-                .is_dag_ancestor_of(block, blue_candidate)?
+                .is_dag_ancestor_of(block, blue_candidate)
             {
                 continue;
             }
@@ -213,26 +200,19 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
             candidate_blues_anticone_sizes.insert(block, anticone_size);
 
             *candidate_blue_anticone_size = candidate_blue_anticone_size.saturating_add(1);
-            if *candidate_blue_anticone_size > self.k || anticone_size == self.k {
+            if *candidate_blue_anticone_size > self.k || anticone_size >= self.k {
                 // k-cluster violation: either candidate's blue anticone exceeded k, or a blue
                 // block in candidate's anticone already has k blue blocks in its own anticone.
                 return Ok(ColoringState::Red);
             }
-
-            // Sanity check that a blue block's blue anticone is not already larger than K.
-            debug_assert!(anticone_size <= self.k, "found blue anticone larger than K");
         }
 
         Ok(ColoringState::Pending)
     }
 
     /// Returns the blue anticone size of `block` from the worldview of `context`.
-    /// Expects `block` to be in the blue set of `context`
-    fn blue_anticone_size(
-        &self,
-        block: Hash,
-        context: &GhostdagData,
-    ) -> Result<KType, ConsensusError> {
+    /// Expects `block` to be in the blue set of `context`.
+    fn blue_anticone_size(&self, block: Hash, context: &GhostdagData) -> Result<KType, DbError> {
         let mut current_blues_anticone_sizes = Arc::clone(&context.blues_anticone_sizes);
         let mut current_selected_parent = context.selected_parent;
         loop {
@@ -243,22 +223,17 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
             if current_selected_parent == self.genesis_hash
                 || current_selected_parent == blockhash::ORIGIN
             {
-                return Err(ConsensusCoreError::from(TraversalError::MissingBlock(block)).into());
+                return Err(DbError::Backend(format!(
+                    "block {block} is not in blue set of the given context"
+                )));
             }
 
             current_blues_anticone_sizes = self
                 .ghostdag_store
                 .get_blues_anticone_sizes(current_selected_parent)?;
-            let next_sp = self
+            current_selected_parent = self
                 .ghostdag_store
                 .get_selected_parent(current_selected_parent)?;
-            if next_sp == current_selected_parent {
-                return Err(ConsensusCoreError::from(TraversalError::CyclicDagDetected(
-                    current_selected_parent,
-                ))
-                .into());
-            }
-            current_selected_parent = next_sp;
         }
     }
 
@@ -266,10 +241,10 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
         &self,
         new_block_data: &GhostdagData,
         blue_candidate: Hash,
-    ) -> Result<ColoringOutput, ConsensusError> {
+    ) -> Result<ColoringOutput, DbError> {
         // The maximum length of new_block_data.mergeset_blues can be K+1 because
         // it contains the selected parent.
-        if new_block_data.mergeset_blues.len() as KType == self.k + 1 {
+        if new_block_data.mergeset_blues.len() as KType == self.k.saturating_add(1) {
             return Ok(ColoringOutput::Red);
         }
 
@@ -306,11 +281,6 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
             }
 
             let next_sp = chain_block.data.selected_parent;
-            if next_sp == blockhash::ORIGIN {
-                return Err(
-                    ConsensusCoreError::from(TraversalError::MissingBlock(blue_candidate)).into(),
-                );
-            }
             chain_block = ChainBlock {
                 hash: Some(next_sp),
                 data: self.ghostdag_store.get_data(next_sp)?.into(),
@@ -336,4 +306,30 @@ enum ColoringState {
 enum ColoringOutput {
     Blue(KType, BlockHashMap<KType>), // (blue anticone size, map of blue anticone sizes for each affected blue)
     Red,
+}
+
+#[cfg(test)]
+mod tests {
+    use jio_consensus_core::config::params::MAINNET_PARAMS;
+    use jio_database::MemoryStore;
+
+    use super::*;
+    use crate::consensus::ConsensusEngine;
+
+    #[test]
+    fn ghostdag_returns_errors_instead_of_panicking_on_empty_or_missing_data() {
+        let engine = ConsensusEngine::new(MAINNET_PARAMS, MemoryStore::new()).expect("engine");
+        let manager = &engine.services().ghostdag_primary_manager;
+
+        assert!(manager.find_selected_parent(std::iter::empty()).is_err());
+        assert!(manager.ghostdag(&[]).is_err());
+
+        // Calling blue_anticone_size for a block not in genesis context returns Err (no panic).
+        let ghost_ctx = manager.genesis_ghostdag_data();
+        assert!(
+            manager
+                .blue_anticone_size(Hash::from_u64_word(999), &ghost_ctx)
+                .is_err()
+        );
+    }
 }

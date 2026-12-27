@@ -1,14 +1,14 @@
 //! GHOSTDAG cluster metadata store.
 
 use std::io::{Read, Write};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use borsh::{BorshDeserialize, BorshSerialize};
 pub use jio_consensus_core::KType;
 use jio_consensus_core::blockhash::BlockHashes;
 use jio_consensus_core::{BlockHashMap, BlueWorkType, HashMapCustomHasher};
-use jio_database::access::CachedDbAccess;
-use jio_database::cache::CachePolicy;
+use jio_database::access::DbAccess;
+use jio_database::cache::{CachePolicy, DbCache};
 use jio_database::db::KeyValueStore;
 use jio_database::errors::DbError;
 use jio_database::registry::DatabaseStorePrefixes;
@@ -182,60 +182,197 @@ pub trait GhostdagStoreReader {
 
 impl<S: KeyValueStore> GhostdagStoreReader for DbGhostdagStore<S> {
     fn get_blue_score(&self, hash: Hash) -> Result<u64, DbError> {
-        Ok(self.get(hash)?.map_or(0, |gd| gd.blue_score))
+        Ok(self.get_arc(hash)?.map_or(0, |gd| gd.blue_score))
     }
 
     fn get_blue_work(&self, hash: Hash) -> Result<BlueWorkType, DbError> {
         Ok(self
-            .get(hash)?
+            .get_arc(hash)?
             .map_or(BlueWorkType::ZERO, |gd| gd.blue_work))
     }
 
     fn get_selected_parent(&self, hash: Hash) -> Result<Hash, DbError> {
-        Ok(self.get(hash)?.ok_or(DbError::KeyNotFound)?.selected_parent)
+        Ok(self
+            .get_arc(hash)?
+            .ok_or(DbError::KeyNotFound)?
+            .selected_parent)
     }
 
     fn get_blues_anticone_sizes(&self, hash: Hash) -> Result<HashKTypeMap, DbError> {
-        Ok(self
-            .get(hash)?
-            .ok_or(DbError::KeyNotFound)?
-            .blues_anticone_sizes)
+        Ok(Arc::clone(
+            &self
+                .get_arc(hash)?
+                .ok_or(DbError::KeyNotFound)?
+                .blues_anticone_sizes,
+        ))
     }
 
     fn get_data(&self, hash: Hash) -> Result<Arc<GhostdagData>, DbError> {
-        Ok(Arc::new(self.get(hash)?.ok_or(DbError::KeyNotFound)?))
+        self.get_arc(hash)?.ok_or(DbError::KeyNotFound)
     }
 }
 
-/// Persistent + cached store mapping block [`Hash`] -> [`GhostdagData`].
+/// Persistent + typed-`Arc` cached store mapping block [`Hash`] -> [`GhostdagData`].
+///
+/// Lock ordering is strictly `cache` → `access` (`store`).
 #[derive(Debug)]
 pub struct DbGhostdagStore<S: KeyValueStore> {
-    access: CachedDbAccess<S>,
+    access: DbAccess<S>,
+    cache: RwLock<DbCache<Hash, Arc<GhostdagData>>>,
 }
 
 impl<S: KeyValueStore> DbGhostdagStore<S> {
-    /// Creates a new [`DbGhostdagStore`] over `store`.
+    /// Creates a new [`DbGhostdagStore`] over `store` with a bounded typed cache governed by `policy`.
     pub fn new(store: Arc<S>, policy: CachePolicy) -> Self {
         Self {
-            access: CachedDbAccess::new(store, DatabaseStorePrefixes::Ghostdag.into(), policy),
+            access: DbAccess::new(store, DatabaseStorePrefixes::Ghostdag.into()),
+            cache: RwLock::new(DbCache::new(policy)),
         }
     }
 
-    /// Inserts `data` for block `hash`.
+    /// Inserts `data` for block `hash`, keeping the typed cache coherent with storage.
     pub fn insert(&self, hash: Hash, data: &GhostdagData) -> Result<(), DbError> {
-        self.access.write(hash.as_ref(), &encode_borsh(data)?)
+        let encoded = encode_borsh(data)?;
+        let cached = Arc::new(data.clone());
+        let mut guard = self.cache.write().map_err(|_| DbError::LockPoisoned)?;
+        self.access.write(hash.as_ref(), &encoded)?;
+        guard.insert(hash, cached);
+        Ok(())
+    }
+
+    /// Removes GHOSTDAG data for `hash` from storage and invalidates the cache entry.
+    pub fn delete(&self, hash: Hash) -> Result<(), DbError> {
+        let mut guard = self.cache.write().map_err(|_| DbError::LockPoisoned)?;
+        self.access.delete(hash.as_ref())?;
+        guard.remove(&hash);
+        Ok(())
+    }
+
+    fn get_arc(&self, hash: Hash) -> Result<Option<Arc<GhostdagData>>, DbError> {
+        {
+            let guard = self.cache.read().map_err(|_| DbError::LockPoisoned)?;
+            if let Some(hit) = guard.get(&hash) {
+                return Ok(Some(hit));
+            }
+        }
+        let mut guard = self.cache.write().map_err(|_| DbError::LockPoisoned)?;
+        if let Some(hit) = guard.get(&hash) {
+            return Ok(Some(hit));
+        }
+        let Some(raw) = self.access.read(hash.as_ref())? else {
+            return Ok(None);
+        };
+        let decoded = Arc::new(decode_borsh(&raw)?);
+        guard.insert(hash, Arc::clone(&decoded));
+        Ok(Some(decoded))
     }
 
     /// Reads [`GhostdagData`] for `hash`.
     pub fn get(&self, hash: Hash) -> Result<Option<GhostdagData>, DbError> {
-        let Some(raw) = self.access.read(hash.as_ref())? else {
-            return Ok(None);
-        };
-        Ok(Some(decode_borsh(&raw)?))
+        Ok(self.get_arc(hash)?.map(|gd| (*gd).clone()))
     }
 
     /// Returns `true` if `hash` has GHOSTDAG data stored.
     pub fn has(&self, hash: Hash) -> Result<bool, DbError> {
+        {
+            let guard = self.cache.read().map_err(|_| DbError::LockPoisoned)?;
+            if guard.contains_key(&hash) {
+                return Ok(true);
+            }
+        }
         self.access.has(hash.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jio_database::db::{DbEntries, MemoryStore, WriteBatch};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingStore {
+        inner: MemoryStore,
+        get_calls: AtomicUsize,
+    }
+
+    impl CountingStore {
+        fn new() -> Self {
+            Self {
+                inner: MemoryStore::new(),
+                get_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn gets(&self) -> usize {
+            self.get_calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl KeyValueStore for CountingStore {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DbError> {
+            self.get_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.get(key)
+        }
+
+        fn put(&self, key: &[u8], value: &[u8]) -> Result<(), DbError> {
+            self.inner.put(key, value)
+        }
+
+        fn delete(&self, key: &[u8]) -> Result<(), DbError> {
+            self.inner.delete(key)
+        }
+
+        fn contains(&self, key: &[u8]) -> Result<bool, DbError> {
+            self.inner.contains(key)
+        }
+
+        fn write_batch(&self, batch: WriteBatch) -> Result<(), DbError> {
+            self.inner.write_batch(batch)
+        }
+
+        fn prefix_scan(&self, prefix: &[u8]) -> Result<DbEntries, DbError> {
+            self.inner.prefix_scan(prefix)
+        }
+    }
+
+    #[test]
+    fn typed_cache_skips_decode_and_stays_coherent_on_update_and_delete() {
+        let backing = Arc::new(CountingStore::new());
+        let store = DbGhostdagStore::new(Arc::clone(&backing), CachePolicy { max_items: 4 });
+        let h1 = Hash::from_u64_word(1);
+        let p1 = Hash::from_u64_word(10);
+        let p2 = Hash::from_u64_word(20);
+
+        let mut gd1 = GhostdagData::new_with_selected_parent(p1, 18);
+        gd1.finalize_score_and_work(5, BlueWorkType::from(100u64));
+        store.insert(h1, &gd1).unwrap();
+
+        // All typed reader calls hit cache with zero backing store reads and share the same Arc.
+        let a = store.get_data(h1).unwrap();
+        let b = store.get_data(h1).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(store.get_blue_score(h1).unwrap(), 5);
+        assert_eq!(store.get_blue_work(h1).unwrap(), BlueWorkType::from(100u64));
+        assert_eq!(store.get_selected_parent(h1).unwrap(), p1);
+        assert_eq!(
+            store.get_blues_anticone_sizes(h1).unwrap().get(&p1),
+            Some(&0)
+        );
+        assert_eq!(backing.gets(), 0);
+
+        // Overwrite updates both storage and typed cache.
+        let mut gd2 = GhostdagData::new_with_selected_parent(p2, 18);
+        gd2.finalize_score_and_work(9, BlueWorkType::from(250u64));
+        store.insert(h1, &gd2).unwrap();
+        assert_eq!(store.get_blue_score(h1).unwrap(), 9);
+        assert_eq!(store.get_blue_work(h1).unwrap(), BlueWorkType::from(250u64));
+        assert_eq!(store.get_selected_parent(h1).unwrap(), p2);
+        assert_eq!(backing.gets(), 0);
+
+        // Delete removes from storage and invalidates cache.
+        store.delete(h1).unwrap();
+        assert!(!store.has(h1).unwrap());
+        assert_eq!(store.get(h1).unwrap(), None);
+        assert_eq!(backing.gets(), 1);
     }
 }

@@ -1,8 +1,9 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use jio_consensus_core::api::ConsensusApi;
 use jio_database::KeyValueStore;
-use jio_p2p::common::P2pError;
+use jio_p2p::common::{MAX_ANTICONE_HASHES, P2pError};
 use jio_p2p::core::P2pMessage;
 
 use crate::flow_context::FlowContext;
@@ -22,15 +23,17 @@ impl<S: KeyValueStore> V6FlowRouter<S> {
     }
 }
 
-impl<S: KeyValueStore> Flow for V6FlowRouter<S> {
+impl<S: KeyValueStore + 'static> Flow for V6FlowRouter<S> {
     fn name(&self) -> &'static str {
         "v6-flow-router"
     }
 
     fn handle_message(&self, msg: P2pMessage) -> Result<Vec<P2pMessage>, P2pError> {
         match msg {
-            P2pMessage::RequestPruningPointAndAnticone { pruning_point } => {
-                let tips = self.ctx.consensus_manager.get_tips().unwrap_or_default();
+            P2pMessage::RequestPruningPointAndAnticone { .. } => {
+                let pruning_point = self.ctx.consensus_manager.engine().pruning_point();
+                let mut tips = self.ctx.consensus_manager.get_tips().unwrap_or_default();
+                tips.truncate(MAX_ANTICONE_HASHES);
                 Ok(vec![P2pMessage::PruningPointAndAnticone {
                     pruning_point,
                     anticone: tips,
