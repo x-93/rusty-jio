@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use jio_consensus_core::config::params::Params;
 use jio_database::db::KeyValueStore;
 use jio_database::errors::DbError;
 use jio_hashes::Hash;
@@ -9,6 +10,50 @@ use jio_math::Uint256;
 
 use crate::model::stores::ghostdag::DbGhostdagStore;
 use crate::model::stores::headers::DbHeadersStore;
+use crate::processes::difficulty::calc_next_difficulty_bits;
+use crate::processes::past_median_time::calc_past_median_time;
+
+/// Computes `(expected_bits, past_median_time_ms)` from the DAG window ending at `selected_parent`.
+pub fn compute_window_state<S: KeyValueStore>(
+    headers: &DbHeadersStore<S>,
+    ghostdag: &DbGhostdagStore<S>,
+    params: &Params,
+    selected_parent: Hash,
+    selected_parent_daa_score: u64,
+    fallback_bits: u32,
+) -> Result<(u32, u64), DbError> {
+    let pmt_len = params
+        .past_median_time_window_size(selected_parent_daa_score)
+        .max(1);
+    let daa_len = params
+        .difficulty_window_size(selected_parent_daa_score)
+        .max(1);
+
+    let samples =
+        collect_dag_daa_and_pmt_windows(headers, ghostdag, selected_parent, daa_len, pmt_len)?;
+
+    let past_median_time =
+        calc_past_median_time(&samples.pmt_timestamps, params.genesis.timestamp);
+
+    let daa_count = samples
+        .daa_timestamps
+        .len()
+        .min(samples.daa_targets.len())
+        .min(daa_len);
+    let next_bits = if daa_count >= 2 {
+        calc_next_difficulty_bits(
+            &samples.daa_timestamps[..daa_count],
+            &samples.daa_targets[..daa_count],
+            params.target_time_per_block,
+            params.max_difficulty_target,
+        )
+        .unwrap_or(fallback_bits)
+    } else {
+        fallback_bits
+    };
+
+    Ok((next_bits, past_median_time))
+}
 
 /// Collects up to `window_size` headers walking backward along `selected_parent` from `tip`.
 pub fn collect_selected_chain_window<S: KeyValueStore>(

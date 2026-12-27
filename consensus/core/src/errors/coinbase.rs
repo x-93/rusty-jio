@@ -55,6 +55,8 @@ pub enum CoinbaseError {
         /// Maximum allowed reward in sompi.
         max: u64,
     },
+    /// Target block time in microseconds is zero or does not evenly divide `1_000_000`.
+    InvalidTargetBlockTimeUs(u64),
 }
 
 impl fmt::Display for CoinbaseError {
@@ -94,6 +96,12 @@ impl fmt::Display for CoinbaseError {
             Self::RewardOverflow => f.write_str("coinbase reward calculation overflowed u64"),
             Self::RewardAboveMax { got, max } => {
                 write!(f, "coinbase reward {got} exceeds maximum allowed {max}")
+            }
+            Self::InvalidTargetBlockTimeUs(us) => {
+                write!(
+                    f,
+                    "invalid target block time {us} us (must be non-zero and divide 1_000_000)"
+                )
             }
         }
     }

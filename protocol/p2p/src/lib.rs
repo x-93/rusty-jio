@@ -3,6 +3,8 @@
 pub mod common;
 pub mod core;
 pub mod handshake;
+pub mod protocol;
+pub mod relay;
 
 #[cfg(test)]
 mod tests {

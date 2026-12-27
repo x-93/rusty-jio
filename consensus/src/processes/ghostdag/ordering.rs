@@ -4,10 +4,14 @@ use jio_consensus_core::BlueWorkType;
 use jio_hashes::Hash;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{
-    services::reachability::ReachabilityService,
-    stores::{
-        ghostdag::GhostdagStoreReader, headers::HeaderStoreReader, relations::RelationsStoreReader,
+use crate::{
+    errors::ConsensusError,
+    model::{
+        services::reachability::ReachabilityService,
+        stores::{
+            ghostdag::GhostdagStoreReader, headers::HeaderStoreReader,
+            relations::RelationsStoreReader,
+        },
     },
 };
 
@@ -48,12 +52,16 @@ impl Ord for SortableBlock {
 impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V: HeaderStoreReader>
     GhostdagManager<T, S, U, V>
 {
-    pub fn sort_blocks(&self, blocks: impl IntoIterator<Item = Hash>) -> Vec<Hash> {
-        let mut sorted_blocks: Vec<Hash> = blocks.into_iter().collect();
-        sorted_blocks.sort_by_cached_key(|block| SortableBlock {
-            hash: *block,
-            blue_work: self.ghostdag_store.get_blue_work(*block).unwrap(),
-        });
-        sorted_blocks
+    pub fn sort_blocks(
+        &self,
+        blocks: impl IntoIterator<Item = Hash>,
+    ) -> Result<Vec<Hash>, ConsensusError> {
+        let mut keyed: Vec<SortableBlock> = Vec::new();
+        for hash in blocks {
+            let blue_work = self.ghostdag_store.get_blue_work(hash)?;
+            keyed.push(SortableBlock { hash, blue_work });
+        }
+        keyed.sort_unstable();
+        Ok(keyed.into_iter().map(|b| b.hash).collect())
     }
 }

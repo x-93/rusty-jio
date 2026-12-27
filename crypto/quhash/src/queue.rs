@@ -73,16 +73,31 @@ pub struct QuHashSnapshot {
 }
 
 /// Post-quantum authenticated FIFO queue set commitment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct QuHash {
     head_hash: Hash,
     tail_hash: Hash,
+    /// `true` when one or more in-window slots were tombstoned since `tail_hash` was last synced.
+    tail_hash_dirty: bool,
     head_seq: u64,
     tail_seq: u64,
     slots: VecDeque<QueueSlot>,
     live_index: HashMap<Hash, u64>,
     dead_count: usize,
 }
+
+impl PartialEq for QuHash {
+    fn eq(&self, other: &Self) -> bool {
+        self.head_hash == other.head_hash
+            && self.head_seq == other.head_seq
+            && self.tail_seq == other.tail_seq
+            && self.dead_count == other.dead_count
+            && self.slots == other.slots
+            && self.live_index == other.live_index
+    }
+}
+
+impl Eq for QuHash {}
 
 impl Default for QuHash {
     fn default() -> Self {
@@ -97,6 +112,7 @@ impl QuHash {
         Self {
             head_hash: init_hash,
             tail_hash: init_hash,
+            tail_hash_dirty: false,
             head_seq: 0,
             tail_seq: 0,
             slots: VecDeque::new(),
@@ -166,6 +182,7 @@ impl QuHash {
         debug_assert!(slot.live);
         slot.live = false;
         self.dead_count += 1;
+        self.tail_hash_dirty = true;
 
         self.cleanup_head();
         Ok(())
@@ -176,11 +193,22 @@ impl QuHash {
         let mut hasher = QuHashFinalizeHash::new();
         hasher
             .update(self.head_hash)
-            .update(self.tail_hash)
+            .update(self.effective_tail_hash())
             .update(self.head_seq.to_le_bytes())
             .update(self.tail_seq.to_le_bytes())
             .update((self.live_index.len() as u64).to_le_bytes());
         hasher.finalize()
+    }
+
+    fn effective_tail_hash(&self) -> Hash {
+        if !self.tail_hash_dirty {
+            return self.tail_hash;
+        }
+        let mut chain = self.head_hash;
+        for slot in &self.slots {
+            chain = chain_step(chain, slot.seq, slot.digest, slot.live);
+        }
+        chain
     }
 
     /// Exports an authenticated snapshot of the active queue window for IBD verification.
@@ -210,7 +238,7 @@ impl QuHash {
                     "non-contiguous sequence number",
                 ));
             }
-            chain = chain_step(chain, slot.seq, slot.digest);
+            chain = chain_step(chain, slot.seq, slot.digest, slot.live);
             if slot.live {
                 if live_index.insert(slot.digest, slot.seq).is_some() {
                     return Err(QuHashError::InvalidSnapshot("duplicate live element"));
@@ -231,6 +259,7 @@ impl QuHash {
         let reconstructed = Self {
             head_hash: snapshot.head_hash,
             tail_hash: chain,
+            tail_hash_dirty: false,
             head_seq: snapshot.head_seq,
             tail_seq: expected_seq,
             slots,
@@ -247,7 +276,9 @@ impl QuHash {
     fn push_tail(&mut self, digest: Hash, live: bool) {
         let seq = self.tail_seq;
         self.tail_seq = self.tail_seq.checked_add(1).expect("u64 sequence space");
-        self.tail_hash = chain_step(self.tail_hash, seq, digest);
+        if !self.tail_hash_dirty {
+            self.tail_hash = chain_step(self.tail_hash, seq, digest, live);
+        }
         self.slots.push_back(QueueSlot { seq, digest, live });
         if live {
             self.live_index.insert(digest, seq);
@@ -258,10 +289,14 @@ impl QuHash {
 
     fn pop_front_slot(&mut self) -> Option<QueueSlot> {
         let slot = self.slots.pop_front()?;
-        self.head_hash = chain_step(self.head_hash, slot.seq, slot.digest);
+        self.head_hash = chain_step(self.head_hash, slot.seq, slot.digest, slot.live);
         self.head_seq += 1;
         if !slot.live {
             self.dead_count -= 1;
+        }
+        if self.slots.is_empty() {
+            self.tail_hash = self.head_hash;
+            self.tail_hash_dirty = false;
         }
         Some(slot)
     }
@@ -284,7 +319,9 @@ impl QuHash {
                 self.pop_front_slot();
                 inspections += 1;
             } else if live_rotated < MAX_LIVE_ROTATIONS_PER_DELETE && self.dead_count > 0 {
-                let popped = self.pop_front_slot().expect("front exists");
+                let Some(popped) = self.pop_front_slot() else {
+                    break;
+                };
                 self.push_tail(popped.digest, true);
                 live_rotated += 1;
                 inspections += 1;
@@ -301,7 +338,9 @@ impl QuHash {
             if !front.live {
                 self.pop_front_slot();
             } else {
-                let popped = self.pop_front_slot().expect("front exists");
+                let Some(popped) = self.pop_front_slot() else {
+                    break;
+                };
                 self.push_tail(popped.digest, true);
             }
         }
@@ -309,9 +348,13 @@ impl QuHash {
 }
 
 #[inline]
-fn chain_step(prev: Hash, seq: u64, digest: Hash) -> Hash {
+fn chain_step(prev: Hash, seq: u64, digest: Hash, live: bool) -> Hash {
     let mut hasher = QuHashChainHash::new();
-    hasher.update(prev).update(seq.to_le_bytes()).update(digest);
+    hasher
+        .update(prev)
+        .update(seq.to_le_bytes())
+        .update(digest)
+        .update([u8::from(live)]);
     hasher.finalize()
 }
 
@@ -404,5 +447,233 @@ mod tests {
         let verified =
             QuHash::from_verified_snapshot(snap, &commitment).expect("snapshot verifies");
         assert_eq!(verified.len(), live.len());
+    }
+
+    fn build_digest(id: u64) -> Hash {
+        QuHashElementHash::hash(id.to_le_bytes())
+    }
+
+    fn assert_snapshot_roundtrip(q: &QuHash) -> QuHash {
+        let commitment = q.finalize();
+        let snap = q.snapshot();
+        let restored =
+            QuHash::from_verified_snapshot(snap, &commitment).expect("valid snapshot round-trip");
+        assert_eq!(restored, *q);
+        assert_eq!(restored.finalize(), commitment);
+        assert!(!restored.tail_hash_dirty);
+        assert_eq!(restored.tail_hash, q.effective_tail_hash());
+        restored
+    }
+
+    #[test]
+    fn quhash_snapshot_roundtrip_all_lifecycle_states() {
+        // (a) Clean live queue (no removals, clean tail cache).
+        let mut q = QuHash::new();
+        let mut digests = Vec::new();
+        for i in 0_u64..12 {
+            let d = build_digest(i);
+            q.insert_digest(d).expect("insert clean");
+            digests.push(d);
+        }
+        assert!(!q.tail_hash_dirty);
+        assert_eq!(q.dead_count, 0);
+        let _ = assert_snapshot_roundtrip(&q);
+
+        // (b) Queue with middle tombstones strictly between head and tail.
+        q.remove_digest(&digests[5]).expect("remove middle 5");
+        q.remove_digest(&digests[6]).expect("remove middle 6");
+        assert!(q.tail_hash_dirty);
+        assert!(q.dead_count > 0);
+        assert!(q.slots.front().expect("non-empty").live);
+        assert!(q.slots.back().expect("non-empty").live);
+        assert!(
+            q.slots
+                .iter()
+                .skip(1)
+                .take(q.slots.len().saturating_sub(2))
+                .any(|slot| !slot.live),
+            "expected at least one middle tombstone"
+        );
+        let _ = assert_snapshot_roundtrip(&q);
+
+        // (c) insert_digest AFTER remove_digest while tail_hash_dirty is true.
+        assert!(q.tail_hash_dirty);
+        let stale_tail_hash = q.tail_hash;
+        for i in 100_u64..104 {
+            let d = build_digest(i);
+            q.insert_digest(d).expect("insert on dirty tail");
+            digests.push(d);
+        }
+        assert!(q.tail_hash_dirty);
+        assert_eq!(q.tail_hash, stale_tail_hash);
+        assert_ne!(q.tail_hash, q.effective_tail_hash());
+        let restored_dirty = assert_snapshot_roundtrip(&q);
+        // Further mutation after restore must stay in exact lockstep.
+        let extra = build_digest(200);
+        q.insert_digest(extra).expect("insert extra live");
+        let mut restored_dirty = restored_dirty;
+        restored_dirty
+            .insert_digest(extra)
+            .expect("insert extra restored");
+        assert_eq!(restored_dirty, q);
+        assert_eq!(restored_dirty.finalize(), q.finalize());
+
+        // (d) Queue after cleanup_head() pops dead slots and rotates live slots.
+        let mut q_rot = QuHash::new();
+        let rot_digests: Vec<Hash> = (0_u64..12)
+            .map(|i| {
+                let d = build_digest(1_000 + i);
+                q_rot.insert_digest(d).expect("insert rot");
+                d
+            })
+            .collect();
+        // Pop dead head slot (head_seq advances 0 -> 1).
+        q_rot.remove_digest(&rot_digests[0]).expect("pop head");
+        assert_eq!(q_rot.head_seq, 1);
+        // Rotate live slots 1, 2 to tail while exposing tombstone 3 at front.
+        q_rot.remove_digest(&rot_digests[3]).expect("rotate live");
+        // Pop tombstones 3 & 5 and rotate live slot 4.
+        q_rot
+            .remove_digest(&rot_digests[5])
+            .expect("pop and rotate");
+        // Leave a tombstone present after pops & rotations (6, 7 rotate; loop stops before 9).
+        q_rot
+            .remove_digest(&rot_digests[9])
+            .expect("leave tombstone");
+        assert!(q_rot.head_seq > 1);
+        assert!(q_rot.tail_seq > 12);
+        assert!(q_rot.dead_count > 0);
+        assert!(q_rot.tail_hash_dirty);
+        let _ = assert_snapshot_roundtrip(&q_rot);
+
+        // (e) Queue drained completely back to empty (with non-zero sequence history).
+        for d in rot_digests {
+            if q_rot.contains_digest(&d) {
+                q_rot.remove_digest(&d).expect("drain");
+            }
+        }
+        assert!(q_rot.is_empty());
+        assert_eq!(q_rot.len(), 0);
+        assert_eq!(q_rot.queue_len(), 0);
+        assert_eq!(q_rot.dead_count, 0);
+        assert_eq!(q_rot.head_seq, q_rot.tail_seq);
+        assert!(q_rot.head_seq > 0);
+        assert!(!q_rot.tail_hash_dirty);
+        let restored_empty = assert_snapshot_roundtrip(&q_rot);
+        assert_ne!(restored_empty.finalize(), QuHash::new().finalize());
+    }
+
+    #[test]
+    fn quhash_snapshot_rejects_live_flag_and_field_forgeries() {
+        let mut q = QuHash::new();
+        let digests: Vec<Hash> = (0_u64..10)
+            .map(|i| {
+                let d = build_digest(500 + i);
+                q.insert_digest(d).expect("insert");
+                d
+            })
+            .collect();
+        // Keep middle tombstones and live slots simultaneously in the window.
+        q.remove_digest(&digests[5]).expect("remove 5");
+        assert!(q.dead_count > 0);
+        assert!(q.len() >= 2);
+
+        let commitment = q.finalize();
+        let valid_snap = q.snapshot();
+        let dead_idx = valid_snap
+            .slots
+            .iter()
+            .position(|slot| !slot.live)
+            .expect("tombstone present");
+        let live_idx = valid_snap
+            .slots
+            .iter()
+            .position(|slot| slot.live)
+            .expect("live slot present");
+        let second_live_idx = valid_snap
+            .slots
+            .iter()
+            .enumerate()
+            .find_map(|(i, slot)| (slot.live && i != live_idx).then_some(i))
+            .expect("second live slot present");
+
+        // 1. Single tombstone flip: live false -> true.
+        let mut single_flip = valid_snap.clone();
+        single_flip.slots[dead_idx].live = true;
+        assert_eq!(
+            QuHash::from_verified_snapshot(single_flip, &commitment),
+            Err(QuHashError::InvalidSnapshot("commitment mismatch"))
+        );
+
+        // 2. Balanced swap: A (false -> true) and B (true -> false), preserving live_count & slots.len().
+        let orig_live_count = valid_snap.slots.iter().filter(|slot| slot.live).count();
+        let mut balanced_swap = valid_snap.clone();
+        balanced_swap.slots[dead_idx].live = true;
+        balanced_swap.slots[live_idx].live = false;
+        assert_eq!(balanced_swap.slots.len(), valid_snap.slots.len());
+        assert_eq!(
+            balanced_swap.slots.iter().filter(|slot| slot.live).count(),
+            orig_live_count
+        );
+        assert_eq!(
+            QuHash::from_verified_snapshot(balanced_swap, &commitment),
+            Err(QuHashError::InvalidSnapshot("commitment mismatch"))
+        );
+
+        // 3. Swapped seq numbers.
+        let mut swapped_seq = valid_snap.clone();
+        let tmp_seq = swapped_seq.slots[0].seq;
+        swapped_seq.slots[0].seq = swapped_seq.slots[1].seq;
+        swapped_seq.slots[1].seq = tmp_seq;
+        assert_eq!(
+            QuHash::from_verified_snapshot(swapped_seq, &commitment),
+            Err(QuHashError::InvalidSnapshot(
+                "non-contiguous sequence number"
+            ))
+        );
+
+        // 4. Tampered seq (single slot jump).
+        let mut tampered_seq = valid_snap.clone();
+        tampered_seq.slots[0].seq += 1;
+        assert_eq!(
+            QuHash::from_verified_snapshot(tampered_seq, &commitment),
+            Err(QuHashError::InvalidSnapshot(
+                "non-contiguous sequence number"
+            ))
+        );
+
+        // 5. Uniformly shifted contiguous seq (bypasses contiguity check, must fail commitment).
+        let mut shifted_seq = valid_snap.clone();
+        shifted_seq.head_seq += 1;
+        for slot in &mut shifted_seq.slots {
+            slot.seq += 1;
+        }
+        assert_eq!(
+            QuHash::from_verified_snapshot(shifted_seq, &commitment),
+            Err(QuHashError::InvalidSnapshot("commitment mismatch"))
+        );
+
+        // 6. Tampered digest (live slot and dead slot).
+        let mut tampered_live_digest = valid_snap.clone();
+        tampered_live_digest.slots[live_idx].digest = build_digest(9_999);
+        assert_eq!(
+            QuHash::from_verified_snapshot(tampered_live_digest, &commitment),
+            Err(QuHashError::InvalidSnapshot("commitment mismatch"))
+        );
+
+        let mut tampered_dead_digest = valid_snap.clone();
+        tampered_dead_digest.slots[dead_idx].digest = build_digest(9_998);
+        assert_eq!(
+            QuHash::from_verified_snapshot(tampered_dead_digest, &commitment),
+            Err(QuHashError::InvalidSnapshot("commitment mismatch"))
+        );
+
+        // 7. Duplicate live digest.
+        let mut dup_live = valid_snap;
+        dup_live.slots[second_live_idx].digest = dup_live.slots[live_idx].digest;
+        assert_eq!(
+            QuHash::from_verified_snapshot(dup_live, &commitment),
+            Err(QuHashError::InvalidSnapshot("duplicate live element"))
+        );
     }
 }
