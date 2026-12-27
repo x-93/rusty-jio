@@ -182,7 +182,7 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
         if let Some(hash) = chain_block.hash
             && self
                 .reachability_service
-                .is_dag_ancestor_of(hash, blue_candidate)
+                .is_dag_ancestor_of(hash, blue_candidate)?
         {
             return Ok(ColoringState::Blue);
         }
@@ -191,7 +191,7 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
             // Skip blocks that exist in the past of blue_candidate.
             if self
                 .reachability_service
-                .is_dag_ancestor_of(block, blue_candidate)
+                .is_dag_ancestor_of(block, blue_candidate)?
             {
                 continue;
             }

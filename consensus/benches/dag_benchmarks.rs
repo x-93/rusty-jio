@@ -96,7 +96,7 @@ fn build_parallel_dag(rounds: usize, width: usize, k: u16) -> SyntheticDag {
         for w in 0..width {
             let h = Hash::from_u64_word(next_id);
             next_id += 1;
-            let gd = gd_manager.ghostdag(&parents, None).expect("gd");
+            let gd = gd_manager.ghostdag(&parents).expect("gd");
             let sp = gd.selected_parent;
             let sp_daa = headers
                 .get_compact(sp)
@@ -166,7 +166,7 @@ fn bench_dag_hot_paths(c: &mut Criterion) {
     gd_group.bench_function("k190_16bps_16tips", |b| {
         b.iter(|| {
             gd_16
-                .ghostdag(black_box(&dag_16.tips), Some(Bps::<16>::mergeset_size_limit()))
+                .ghostdag(black_box(&dag_16.tips))
                 .expect("ghostdag 16bps")
         })
     });
@@ -183,7 +183,7 @@ fn bench_dag_hot_paths(c: &mut Criterion) {
     gd_group.bench_function("k362_32bps_16tips", |b| {
         b.iter(|| {
             gd_32
-                .ghostdag(black_box(&dag_32.tips), Some(Bps::<32>::mergeset_size_limit()))
+                .ghostdag(black_box(&dag_32.tips))
                 .expect("ghostdag 32bps")
         })
     });

@@ -36,7 +36,7 @@ pub fn unordered_mergeset_without_selected_parent<
                 continue;
             }
 
-            if reachability.is_dag_ancestor_of(*parent, selected_parent) {
+            if reachability.is_dag_ancestor_of(*parent, selected_parent)? {
                 past.insert(*parent);
                 continue;
             }
