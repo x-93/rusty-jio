@@ -144,7 +144,7 @@ impl KeyValueStore for MemoryStore {
     fn prefix_scan(&self, prefix: &[u8]) -> Result<DbEntries, DbError> {
         let guard = self.entries.read().map_err(|_| DbError::LockPoisoned)?;
         let out = guard
-            .range(prefix.to_vec()..)
+            .range::<[u8], _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
             .take_while(|(k, _)| k.starts_with(prefix))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();

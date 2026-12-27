@@ -37,6 +37,24 @@ pub enum CoinbaseError {
     PayloadLenAboveMax(usize, usize),
     /// Coinbase payload is too short to contain the declared script public key.
     PayloadCantContainScriptPublicKey(usize, usize),
+    /// Transaction is not a coinbase transaction.
+    NotCoinbase,
+    /// Coinbase blue score does not match the expected value.
+    UnexpectedBlueScore {
+        /// Blue score decoded from the coinbase payload.
+        got: u64,
+        /// Expected blue score.
+        expected: u64,
+    },
+    /// Summing coinbase reward outputs overflowed `u64`.
+    RewardOverflow,
+    /// Total coinbase output value exceeds the maximum allowed reward.
+    RewardAboveMax {
+        /// Total output value in sompi.
+        got: u64,
+        /// Maximum allowed reward in sompi.
+        max: u64,
+    },
 }
 
 impl fmt::Display for CoinbaseError {
@@ -69,6 +87,14 @@ impl fmt::Display for CoinbaseError {
                 f,
                 "coinbase payload length {actual} cannot contain script public key requiring {needed} bytes"
             ),
+            Self::NotCoinbase => f.write_str("transaction is not a coinbase transaction"),
+            Self::UnexpectedBlueScore { got, expected } => {
+                write!(f, "coinbase blue score {got} does not match expected {expected}")
+            }
+            Self::RewardOverflow => f.write_str("coinbase reward calculation overflowed u64"),
+            Self::RewardAboveMax { got, max } => {
+                write!(f, "coinbase reward {got} exceeds maximum allowed {max}")
+            }
         }
     }
 }

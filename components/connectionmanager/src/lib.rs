@@ -90,43 +90,52 @@ impl<S: KeyValueStore> ConnectionManager<S> {
             return Err(ConnectionManagerError::PeerBanned(addr));
         }
 
-        let mut peers = self
-            .peers
-            .write()
-            .map_err(|_| ConnectionManagerError::LockPoisoned)?;
-        if peers.contains_key(&addr) {
-            return Err(ConnectionManagerError::AlreadyConnected(addr));
-        }
-
-        let (inbound, outbound) = peers.values().fold((0usize, 0usize), |(i, o), p| {
-            if p.is_outbound {
-                (i, o + 1)
-            } else {
-                (i + 1, o)
+        {
+            let mut peers = self
+                .peers
+                .write()
+                .map_err(|_| ConnectionManagerError::LockPoisoned)?;
+            if peers.contains_key(&addr) {
+                return Err(ConnectionManagerError::AlreadyConnected(addr));
             }
-        });
-        if is_outbound && outbound >= self.config.max_outbound {
-            return Err(ConnectionManagerError::OutboundLimitReached(
-                self.config.max_outbound,
-            ));
-        }
-        if !is_outbound && inbound >= self.config.max_inbound {
-            return Err(ConnectionManagerError::InboundLimitReached(
-                self.config.max_inbound,
-            ));
+
+            let (inbound, outbound) = peers.values().fold((0usize, 0usize), |(i, o), p| {
+                if p.is_outbound {
+                    (i, o + 1)
+                } else {
+                    (i + 1, o)
+                }
+            });
+            if is_outbound && outbound >= self.config.max_outbound {
+                return Err(ConnectionManagerError::OutboundLimitReached(
+                    self.config.max_outbound,
+                ));
+            }
+            if !is_outbound && inbound >= self.config.max_inbound {
+                return Err(ConnectionManagerError::InboundLimitReached(
+                    self.config.max_inbound,
+                ));
+            }
+
+            peers.insert(
+                addr,
+                PeerSummary {
+                    addr,
+                    is_outbound,
+                    connected_at_ms: unix_now_ms(),
+                    user_agent: user_agent.into(),
+                    protocol_version,
+                },
+            );
         }
 
-        peers.insert(
-            addr,
-            PeerSummary {
-                addr,
-                is_outbound,
-                connected_at_ms: unix_now_ms(),
-                user_agent: user_agent.into(),
-                protocol_version,
-            },
-        );
-        self.address_manager.mark_good(addr)?;
+        // Persist peer health outside the `peers` lock; roll back the reservation on DB failure.
+        if let Err(err) = self.address_manager.mark_good(addr) {
+            if let Ok(mut peers) = self.peers.write() {
+                peers.remove(&addr);
+            }
+            return Err(err.into());
+        }
         if let Ok(mut backoff) = self.backoff.write() {
             backoff.remove(&addr);
         }
@@ -164,6 +173,10 @@ impl<S: KeyValueStore> ConnectionManager<S> {
         limit: usize,
     ) -> Result<Vec<SocketAddr>, ConnectionManagerError> {
         let now = unix_now_ms();
+        // Fetch candidates from storage before acquiring in-memory locks.
+        let candidates = self
+            .address_manager
+            .get_addresses(limit.saturating_mul(4))?;
         let peers = self
             .peers
             .read()
@@ -177,9 +190,6 @@ impl<S: KeyValueStore> ConnectionManager<S> {
             return Ok(Vec::new());
         }
         let needed = (self.config.max_outbound - outbound_count).min(limit);
-        let candidates = self
-            .address_manager
-            .get_addresses(limit.saturating_mul(4))?;
         let mut out = Vec::new();
         for addr in candidates {
             if peers.contains_key(&addr) {

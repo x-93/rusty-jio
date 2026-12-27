@@ -14,7 +14,9 @@ use crate::model::services::statuses::StatusesService;
 use crate::model::stores::ghostdag::DbGhostdagStore;
 use crate::model::stores::headers::DbHeadersStore;
 use crate::model::stores::relations::DbRelationsStore;
-use crate::processes::coinbase::CoinbaseManager;
+use crate::processes::coinbase::{
+    CoinbaseManager, DEFAULT_MAX_COINBASE_PAYLOAD_LEN, DEFAULT_MAX_COINBASE_SCRIPT_PUBKEY_LEN,
+};
 use crate::processes::ghostdag::protocol::GhostdagManager;
 
 /// Primary GHOSTDAG manager wired to `rusty-jio` persistent stores.
@@ -34,7 +36,7 @@ pub struct ConsensusServices<S: KeyValueStore> {
     pub coinbase_manager: CoinbaseManager,
 }
 
-impl<S: KeyValueStore + Clone> Clone for ConsensusServices<S> {
+impl<S: KeyValueStore> Clone for ConsensusServices<S> {
     fn clone(&self) -> Self {
         Self {
             reachability: self.reachability.clone(),
@@ -73,8 +75,8 @@ impl<S: KeyValueStore> ConsensusServices<S> {
             reachability.clone(),
         ));
         let coinbase_manager = CoinbaseManager::new(
-            150,
-            4_096,
+            DEFAULT_MAX_COINBASE_SCRIPT_PUBKEY_LEN,
+            DEFAULT_MAX_COINBASE_PAYLOAD_LEN,
             params.deflationary_phase_daa_score,
             params.pre_deflationary_phase_base_subsidy,
             params.target_time_per_block,

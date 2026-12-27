@@ -87,7 +87,7 @@ impl Hash {
     }
 }
 
-// Override the default Hash implementation, to: A. improve perf a bit (siphash works over u64s), B. allow a hasher to just take the first u64.
+// Override the default Hash implementation, to: A. improve perf a bit (siphash works over u64s), B. allow a hasher to just take the last u64.
 // Don't change this without looking at `consensus/core/src/blockhash/BlockHashMap`.
 impl StdHash for Hash {
     #[inline(always)]

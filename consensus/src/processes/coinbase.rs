@@ -6,9 +6,12 @@ use jio_consensus_core::{
     subnets,
     tx::{ScriptPublicKey, Transaction, TransactionOutput},
 };
-use std::convert::TryInto;
 
 use crate::model::stores::ghostdag::GhostdagData;
+
+pub const DEFAULT_MAX_COINBASE_SCRIPT_PUBKEY_LEN: u8 = 150;
+pub const DEFAULT_MAX_COINBASE_PAYLOAD_LEN: usize = 4_096;
+const LEGACY_MAX_COINBASE_PAYLOAD_LEN: usize = 204;
 
 const LENGTH_OF_BLUE_SCORE: usize = size_of::<u64>();
 const LENGTH_OF_SUBSIDY: usize = size_of::<u64>();
@@ -53,7 +56,14 @@ impl<'a> PayloadParser<'a> {
         Self { remaining: data }
     }
 
-    /// Returns a slice with the first `n` bytes of `remaining`, while setting `remaining` to the remaining part
+    /// Reads and advances by `N` bytes without panicking.
+    fn take_array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (&chunk, remaining) = self.remaining.split_first_chunk::<N>()?;
+        self.remaining = remaining;
+        Some(chunk)
+    }
+
+    /// Returns a slice with the first `n` bytes of `remaining`, advancing `remaining`.
     fn take(&mut self, n: usize) -> &[u8] {
         let (segment, remaining) = self.remaining.split_at(n);
         self.remaining = remaining;
@@ -114,9 +124,13 @@ impl CoinbaseManager {
             .filter(|h| !mergeset_non_daa.contains(h))
         {
             let reward_data = mergeset_rewards.get(blue).unwrap();
-            if reward_data.subsidy + reward_data.total_fees > 0 {
+            let total = reward_data
+                .subsidy
+                .checked_add(reward_data.total_fees)
+                .ok_or(CoinbaseError::RewardOverflow)?;
+            if total > 0 {
                 outputs.push(TransactionOutput::new(
-                    reward_data.subsidy + reward_data.total_fees,
+                    total,
                     reward_data.script_public_key.clone(),
                 ));
             }
@@ -131,7 +145,13 @@ impl CoinbaseManager {
             .filter(|h| !mergeset_non_daa.contains(h))
         {
             let reward_data = mergeset_rewards.get(red).unwrap();
-            red_reward += reward_data.subsidy + reward_data.total_fees;
+            let total = reward_data
+                .subsidy
+                .checked_add(reward_data.total_fees)
+                .ok_or(CoinbaseError::RewardOverflow)?;
+            red_reward = red_reward
+                .checked_add(total)
+                .ok_or(CoinbaseError::RewardOverflow)?;
         }
         if red_reward > 0 {
             outputs.push(TransactionOutput::new(
@@ -208,9 +228,14 @@ impl CoinbaseManager {
             ));
         }
 
+        let header_len = LENGTH_OF_BLUE_SCORE + LENGTH_OF_SUBSIDY;
+        if payload.len() < header_len {
+            return Err(CoinbaseError::PayloadLenBelowMin(payload.len(), header_len));
+        }
+
         // Keep only blue score and subsidy. Note that truncate does not modify capacity, so
         // the usual case where the payloads are the same size will not trigger a reallocation
-        payload.truncate(LENGTH_OF_BLUE_SCORE + LENGTH_OF_SUBSIDY);
+        payload.truncate(header_len);
         payload.extend(
             miner_data
                 .script_public_key
@@ -230,65 +255,11 @@ impl CoinbaseManager {
         &self,
         payload: &'a [u8],
     ) -> CoinbaseResult<CoinbaseData<&'a [u8]>> {
-        if payload.len() < MIN_PAYLOAD_LENGTH {
-            return Err(CoinbaseError::PayloadLenBelowMin(
-                payload.len(),
-                MIN_PAYLOAD_LENGTH,
-            ));
-        }
-
-        if payload.len() > self.max_coinbase_payload_len {
-            return Err(CoinbaseError::PayloadLenAboveMax(
-                payload.len(),
-                self.max_coinbase_payload_len,
-            ));
-        }
-
-        let mut parser = PayloadParser::new(payload);
-
-        let blue_score = u64::from_le_bytes(parser.take(LENGTH_OF_BLUE_SCORE).try_into().unwrap());
-        let subsidy = u64::from_le_bytes(parser.take(LENGTH_OF_SUBSIDY).try_into().unwrap());
-        let script_pub_key_version = u16::from_le_bytes(
-            parser
-                .take(LENGTH_OF_SCRIPT_PUB_KEY_VERSION)
-                .try_into()
-                .unwrap(),
-        );
-        let script_pub_key_len = u8::from_le_bytes(
-            parser
-                .take(LENGTH_OF_SCRIPT_PUB_KEY_LENGTH)
-                .try_into()
-                .unwrap(),
-        );
-
-        if script_pub_key_len > self.coinbase_payload_script_public_key_max_len {
-            return Err(CoinbaseError::PayloadScriptPublicKeyLenAboveMax(
-                script_pub_key_len as usize,
-                self.coinbase_payload_script_public_key_max_len,
-            ));
-        }
-
-        if parser.remaining.len() < script_pub_key_len as usize {
-            return Err(CoinbaseError::PayloadCantContainScriptPublicKey(
-                payload.len(),
-                MIN_PAYLOAD_LENGTH + script_pub_key_len as usize,
-            ));
-        }
-
-        let script_public_key = ScriptPublicKey::new(
-            script_pub_key_version,
-            parser.take(script_pub_key_len as usize).to_vec(),
-        );
-        let extra_data = parser.remaining;
-
-        Ok(CoinbaseData {
-            blue_score,
-            subsidy,
-            miner_data: MinerData {
-                script_public_key,
-                extra_data,
-            },
-        })
+        deserialize_coinbase_payload_with_limits(
+            payload,
+            self.coinbase_payload_script_public_key_max_len,
+            self.max_coinbase_payload_len,
+        )
     }
 
     pub fn calc_block_subsidy(&self, daa_score: u64) -> u64 {
@@ -325,11 +296,83 @@ impl CoinbaseManager {
     }
 }
 
+fn deserialize_coinbase_payload_with_limits(
+    payload: &[u8],
+    max_script_pub_key_len: u8,
+    max_payload_len: usize,
+) -> CoinbaseResult<CoinbaseData<&[u8]>> {
+    if payload.len() < MIN_PAYLOAD_LENGTH {
+        return Err(CoinbaseError::PayloadLenBelowMin(
+            payload.len(),
+            MIN_PAYLOAD_LENGTH,
+        ));
+    }
+
+    if payload.len() > max_payload_len {
+        return Err(CoinbaseError::PayloadLenAboveMax(
+            payload.len(),
+            max_payload_len,
+        ));
+    }
+
+    let mut parser = PayloadParser::new(payload);
+
+    let blue_score = u64::from_le_bytes(
+        parser
+            .take_array::<LENGTH_OF_BLUE_SCORE>()
+            .ok_or(CoinbaseError::PayloadLenBelowMin(payload.len(), MIN_PAYLOAD_LENGTH))?,
+    );
+    let subsidy = u64::from_le_bytes(
+        parser
+            .take_array::<LENGTH_OF_SUBSIDY>()
+            .ok_or(CoinbaseError::PayloadLenBelowMin(payload.len(), MIN_PAYLOAD_LENGTH))?,
+    );
+    let script_pub_key_version = u16::from_le_bytes(
+        parser
+            .take_array::<LENGTH_OF_SCRIPT_PUB_KEY_VERSION>()
+            .ok_or(CoinbaseError::PayloadLenBelowMin(payload.len(), MIN_PAYLOAD_LENGTH))?,
+    );
+    let script_pub_key_len = u8::from_le_bytes(
+        parser
+            .take_array::<LENGTH_OF_SCRIPT_PUB_KEY_LENGTH>()
+            .ok_or(CoinbaseError::PayloadLenBelowMin(payload.len(), MIN_PAYLOAD_LENGTH))?,
+    );
+
+    if script_pub_key_len > max_script_pub_key_len {
+        return Err(CoinbaseError::PayloadScriptPublicKeyLenAboveMax(
+            script_pub_key_len as usize,
+            max_script_pub_key_len,
+        ));
+    }
+
+    if parser.remaining.len() < script_pub_key_len as usize {
+        return Err(CoinbaseError::PayloadCantContainScriptPublicKey(
+            payload.len(),
+            MIN_PAYLOAD_LENGTH + script_pub_key_len as usize,
+        ));
+    }
+
+    let script_public_key = ScriptPublicKey::new(
+        script_pub_key_version,
+        parser.take(script_pub_key_len as usize).to_vec(),
+    );
+    let extra_data = parser.remaining;
+
+    Ok(CoinbaseData {
+        blue_score,
+        subsidy,
+        miner_data: MinerData {
+            script_public_key,
+            extra_data,
+        },
+    })
+}
+
 /// Computes the block subsidy in sompi at `daa_score` for `params` using [`CoinbaseManager`].
 pub fn calc_block_subsidy(params: &jio_consensus_core::config::params::Params, daa_score: u64) -> u64 {
     CoinbaseManager::new(
-        150,
-        204,
+        DEFAULT_MAX_COINBASE_SCRIPT_PUBKEY_LEN,
+        LEGACY_MAX_COINBASE_PAYLOAD_LEN,
         params.deflationary_phase_daa_score,
         params.pre_deflationary_phase_base_subsidy,
         params.target_time_per_block,
@@ -344,26 +387,29 @@ pub fn validate_coinbase_transaction(
     max_reward: u64,
 ) -> CoinbaseResult<CoinbaseData<Vec<u8>>> {
     if !tx.is_coinbase() {
-        return Err(CoinbaseError::PayloadLenBelowMin(0, MIN_PAYLOAD_LENGTH));
+        return Err(CoinbaseError::NotCoinbase);
     }
-    let cbm = CoinbaseManager::new(150, 4_096, 0, 0, 1_000);
-    let parsed = cbm.deserialize_coinbase_payload(&tx.payload)?;
+    let parsed = deserialize_coinbase_payload_with_limits(
+        &tx.payload,
+        DEFAULT_MAX_COINBASE_SCRIPT_PUBKEY_LEN,
+        DEFAULT_MAX_COINBASE_PAYLOAD_LEN,
+    )?;
     if parsed.blue_score != expected_blue_score {
-        return Err(CoinbaseError::PayloadLenBelowMin(
-            parsed.blue_score as usize,
-            expected_blue_score as usize,
-        ));
+        return Err(CoinbaseError::UnexpectedBlueScore {
+            got: parsed.blue_score,
+            expected: expected_blue_score,
+        });
     }
     let total_out: u64 = tx
         .outputs
         .iter()
         .try_fold(0_u64, |acc, o| acc.checked_add(o.value))
-        .ok_or(CoinbaseError::PayloadLenAboveMax(usize::MAX, usize::MAX))?;
+        .ok_or(CoinbaseError::RewardOverflow)?;
     if total_out > max_reward {
-        return Err(CoinbaseError::PayloadLenAboveMax(
-            total_out as usize,
-            max_reward as usize,
-        ));
+        return Err(CoinbaseError::RewardAboveMax {
+            got: total_out,
+            max: max_reward,
+        });
     }
     Ok(CoinbaseData {
         blue_score: parsed.blue_score,

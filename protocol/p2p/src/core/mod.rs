@@ -94,7 +94,10 @@ pub fn write_frame<W: Write>(writer: &mut W, msg: &P2pMessage) -> Result<(), P2p
     Ok(())
 }
 
-/// Reads a length-prefixed Borsh frame from `reader`, enforcing [`MAX_P2P_FRAME_BYTES`].
+const INITIAL_FRAME_CAP: usize = 64 * 1024;
+
+/// Reads a length-prefixed Borsh frame from `reader`, enforcing [`MAX_P2P_FRAME_BYTES`]
+/// without pre-allocating the full declared length before payload bytes arrive.
 pub fn read_frame<R: Read>(reader: &mut R) -> Result<P2pMessage, P2pError> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf)?;
@@ -102,7 +105,37 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<P2pMessage, P2pError> {
     if len > MAX_P2P_FRAME_BYTES {
         return Err(P2pError::FrameTooLarge(len));
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
+    let mut buf = Vec::with_capacity(len.min(INITIAL_FRAME_CAP));
+    let read = reader.by_ref().take(len as u64).read_to_end(&mut buf)?;
+    if read != len {
+        return Err(P2pError::Io(std::io::Error::from(
+            std::io::ErrorKind::UnexpectedEof,
+        )));
+    }
     borsh::from_slice(&buf).map_err(|e| P2pError::Serialization(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_frame_rejects_truncated_max_length_header_without_oom() {
+        let len = (MAX_P2P_FRAME_BYTES as u32).to_le_bytes();
+        let mut cursor = Cursor::new(len);
+        let err = read_frame(&mut cursor).unwrap_err();
+        assert!(matches!(
+            err,
+            P2pError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
+    fn frame_round_trip() {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &P2pMessage::Ping { nonce: 99 }).unwrap();
+        let msg = read_frame(&mut Cursor::new(wire)).unwrap();
+        assert!(matches!(msg, P2pMessage::Ping { nonce: 99 }));
+    }
 }

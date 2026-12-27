@@ -1,12 +1,16 @@
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const MAX_CONCURRENT_CONNS: usize = 128;
+const MAX_CONCURRENT_HEALTH_CONNS: usize = 16;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const HEALTH_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const HEALTH_MAX_REQUEST_BYTES: usize = 1024;
+const ACCEPT_IDLE_SLEEP: Duration = Duration::from_millis(25);
 
 use jio_addresses::{Address, Prefix};
 use jio_consensus_core::constants::SOMPI_PER_JIO;
@@ -35,9 +39,143 @@ pub fn log_info(msg: &str) {
     let _ = std::io::Write::flush(&mut std::io::stdout());
 }
 
+struct ActiveSlotGuard(Arc<AtomicUsize>);
+
+impl ActiveSlotGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Relaxed);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(next) => current = next,
+            }
+        }
+    }
+}
+
+impl Drop for ActiveSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn join_handles(handles: &mut Vec<JoinHandle<()>>) {
+    for handle in handles.drain(..) {
+        let _ = handle.join();
+    }
+}
+
+fn spawn_accept_loop<F>(
+    service_name: &'static str,
+    listen_addr: SocketAddr,
+    max_conns: usize,
+    io_timeout: Duration,
+    idle_sleep: Duration,
+    shutdown: ShutdownSignal,
+    handler: F,
+) -> Result<JoinHandle<()>, CoreError>
+where
+    F: Fn(TcpStream, SocketAddr) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind(listen_addr).map_err(|e| CoreError::ServiceFailed {
+        service: service_name.to_string(),
+        reason: e.to_string(),
+    })?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| CoreError::ServiceFailed {
+            service: service_name.to_string(),
+            reason: e.to_string(),
+        })?;
+
+    let handler = Arc::new(handler);
+    let active = Arc::new(AtomicUsize::new(0));
+    thread::Builder::new()
+        .name(service_name.to_string())
+        .spawn(move || {
+            while !shutdown.is_triggered() {
+                match listener.accept() {
+                    Ok((stream, peer_addr)) => {
+                        let Some(slot) = ActiveSlotGuard::try_acquire(&active, max_conns) else {
+                            drop(stream);
+                            continue;
+                        };
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(io_timeout));
+                        let _ = stream.set_write_timeout(Some(io_timeout));
+                        let h = Arc::clone(&handler);
+                        if thread::Builder::new()
+                            .spawn(move || {
+                                let _slot = slot;
+                                h(stream, peer_addr);
+                            })
+                            .is_err()
+                        {
+                            // `slot` drops here if spawning fails, releasing the counter immediately.
+                            log_info(&format!("{service_name}: failed to spawn worker thread"));
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(idle_sleep);
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(|e| CoreError::ServiceFailed {
+            service: service_name.to_string(),
+            reason: e.to_string(),
+        })
+}
+
+fn read_http_request_line<R: Read>(reader: &mut R) -> String {
+    let mut buf = Vec::with_capacity(128);
+    let mut chunk = [0u8; 128];
+    while buf.len() < HEALTH_MAX_REQUEST_BYTES {
+        let remaining = HEALTH_MAX_REQUEST_BYTES - buf.len();
+        let to_read = remaining.min(chunk.len());
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(2).any(|w| w == b"\r\n") || buf.contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn health_response(first_line: &str) -> (&'static str, &'static str) {
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let path = target.split('?').next().unwrap_or(target);
+    if method == "GET" && (path == "/health" || path == "/") {
+        ("200 OK", "{\"status\":\"ok\",\"service\":\"jiopad\"}")
+    } else {
+        ("404 Not Found", "{\"status\":\"not_found\"}")
+    }
+}
+
 struct HttpHealthService {
     listen_addr: SocketAddr,
     shutdown: ShutdownSignal,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl Service for HttpHealthService {
@@ -46,54 +184,30 @@ impl Service for HttpHealthService {
     }
 
     fn start(&mut self) -> Result<(), CoreError> {
-        let listener = TcpListener::bind(self.listen_addr).map_err(|e| CoreError::ServiceFailed {
-            service: self.name().to_string(),
-            reason: e.to_string(),
-        })?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| CoreError::ServiceFailed {
-                service: self.name().to_string(),
-                reason: e.to_string(),
-            })?;
+        let handle = spawn_accept_loop(
+            self.name(),
+            self.listen_addr,
+            MAX_CONCURRENT_HEALTH_CONNS,
+            HEALTH_IO_TIMEOUT,
+            Duration::from_millis(50),
+            self.shutdown.clone(),
+            |mut stream, _| {
+                let first_line = read_http_request_line(&mut stream);
+                let (status, body) = health_response(&first_line);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            },
+        )?;
         log_info(&format!("HTTP health listening on {}", self.listen_addr));
-
-        let shutdown = self.shutdown.clone();
-        thread::spawn(move || {
-            while !shutdown.is_triggered() {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut request = [0u8; 1024];
-                        let count = stream.read(&mut request).unwrap_or(0);
-                        let first_line = std::str::from_utf8(&request[..count])
-                            .ok()
-                            .and_then(|request| request.lines().next())
-                            .unwrap_or("");
-                        let (status, body) = if first_line.starts_with("GET /health ")
-                            || first_line.starts_with("GET / ")
-                        {
-                            ("200 OK", "{\"status\":\"ok\",\"service\":\"jiopad\"}")
-                        } else {
-                            ("404 Not Found", "{\"status\":\"not_found\"}")
-                        };
-                        let response = format!(
-                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = stream.write_all(response.as_bytes());
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
+        self.handles.push(handle);
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), CoreError> {
+        join_handles(&mut self.handles);
         Ok(())
     }
 }
@@ -103,6 +217,7 @@ struct P2pService<S: KeyValueStore + 'static> {
     connect_peers: Vec<SocketAddr>,
     node: Arc<JiopadNode<S>>,
     shutdown: ShutdownSignal,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl<S: KeyValueStore + 'static> Service for P2pService<S> {
@@ -111,58 +226,41 @@ impl<S: KeyValueStore + 'static> Service for P2pService<S> {
     }
 
     fn start(&mut self) -> Result<(), CoreError> {
-        let listener =
-            TcpListener::bind(self.listen_addr).map_err(|e| CoreError::ServiceFailed {
-                service: self.name().to_string(),
-                reason: e.to_string(),
-            })?;
-        let _ = listener.set_nonblocking(true);
+        let node = Arc::clone(&self.node);
+        let handle = spawn_accept_loop(
+            self.name(),
+            self.listen_addr,
+            MAX_CONCURRENT_CONNS,
+            SOCKET_IO_TIMEOUT,
+            Duration::from_millis(50),
+            self.shutdown.clone(),
+            move |mut stream, peer_addr| {
+                let _ = node.serve_p2p_peer(&mut stream, peer_addr);
+            },
+        )?;
         log_info(&format!(
             "P2P listening on {} (protocol v5/v6)",
             self.listen_addr
         ));
-
-        let node = Arc::clone(&self.node);
-        let shutdown = self.shutdown.clone();
-        let active = Arc::new(AtomicUsize::new(0));
-        thread::spawn(move || {
-            while !shutdown.is_triggered() {
-                match listener.accept() {
-                    Ok((mut stream, peer_addr)) => {
-                        if active.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
-                            drop(stream);
-                            continue;
-                        }
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
-                        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-                        let peer_node = Arc::clone(&node);
-                        let active_c = Arc::clone(&active);
-                        active_c.fetch_add(1, Ordering::Relaxed);
-                        thread::spawn(move || {
-                            let _ = peer_node.serve_p2p_peer(&mut stream, peer_addr);
-                            active_c.fetch_sub(1, Ordering::Relaxed);
-                        });
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
+        self.handles.push(handle);
 
         for &peer in &self.connect_peers {
             let dial_node = Arc::clone(&self.node);
             log_info(&format!("Dialing outbound peer {peer}"));
-            thread::spawn(move || {
-                let _ = dial_node.connect_p2p_peer(peer);
-            });
+            if let Ok(dial_handle) = thread::Builder::new()
+                .name(format!("p2p-dial-{peer}"))
+                .spawn(move || {
+                    let _ = dial_node.connect_p2p_peer(peer);
+                })
+            {
+                self.handles.push(dial_handle);
+            }
         }
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), CoreError> {
+        join_handles(&mut self.handles);
         Ok(())
     }
 }
@@ -172,6 +270,7 @@ struct WrpcService<S: KeyValueStore + 'static> {
     server: Arc<WrpcServer>,
     node: Arc<JiopadNode<S>>,
     shutdown: ShutdownSignal,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl<S: KeyValueStore + 'static> Service for WrpcService<S> {
@@ -180,50 +279,27 @@ impl<S: KeyValueStore + 'static> Service for WrpcService<S> {
     }
 
     fn start(&mut self) -> Result<(), CoreError> {
-        let listener =
-            TcpListener::bind(self.listen_addr).map_err(|e| CoreError::ServiceFailed {
-                service: self.name().to_string(),
-                reason: e.to_string(),
-            })?;
-        let _ = listener.set_nonblocking(true);
-        log_info(&format!("wRPC (JSON) listening on {}", self.listen_addr));
-
         let srv = Arc::clone(&self.server);
         let node = Arc::clone(&self.node);
-        let shutdown = self.shutdown.clone();
-        let active = Arc::new(AtomicUsize::new(0));
-        thread::spawn(move || {
-            while !shutdown.is_triggered() {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        if active.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
-                            drop(stream);
-                            continue;
-                        }
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
-                        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-                        let s = Arc::clone(&srv);
-                        let n = Arc::clone(&node);
-                        let active_c = Arc::clone(&active);
-                        active_c.fetch_add(1, Ordering::Relaxed);
-                        thread::spawn(move || {
-                            let _ = s.serve_one(&mut stream);
-                            n.rpc_counters.record_request(0);
-                            active_c.fetch_sub(1, Ordering::Relaxed);
-                        });
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
+        let handle = spawn_accept_loop(
+            self.name(),
+            self.listen_addr,
+            MAX_CONCURRENT_CONNS,
+            SOCKET_IO_TIMEOUT,
+            ACCEPT_IDLE_SLEEP,
+            self.shutdown.clone(),
+            move |mut stream, _| {
+                let _ = srv.serve_one(&mut stream);
+                node.rpc_counters.record_request(0);
+            },
+        )?;
+        log_info(&format!("wRPC (JSON) listening on {}", self.listen_addr));
+        self.handles.push(handle);
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), CoreError> {
+        join_handles(&mut self.handles);
         Ok(())
     }
 }
@@ -233,6 +309,7 @@ struct GrpcService<S: KeyValueStore + 'static> {
     server: Arc<GrpcServer>,
     node: Arc<JiopadNode<S>>,
     shutdown: ShutdownSignal,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl<S: KeyValueStore + 'static> Service for GrpcService<S> {
@@ -241,50 +318,27 @@ impl<S: KeyValueStore + 'static> Service for GrpcService<S> {
     }
 
     fn start(&mut self) -> Result<(), CoreError> {
-        let listener =
-            TcpListener::bind(self.listen_addr).map_err(|e| CoreError::ServiceFailed {
-                service: self.name().to_string(),
-                reason: e.to_string(),
-            })?;
-        let _ = listener.set_nonblocking(true);
-        log_info(&format!("gRPC listening on {}", self.listen_addr));
-
         let srv = Arc::clone(&self.server);
         let node = Arc::clone(&self.node);
-        let shutdown = self.shutdown.clone();
-        let active = Arc::new(AtomicUsize::new(0));
-        thread::spawn(move || {
-            while !shutdown.is_triggered() {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        if active.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
-                            drop(stream);
-                            continue;
-                        }
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
-                        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-                        let s = Arc::clone(&srv);
-                        let n = Arc::clone(&node);
-                        let active_c = Arc::clone(&active);
-                        active_c.fetch_add(1, Ordering::Relaxed);
-                        thread::spawn(move || {
-                            let _ = s.serve_one(&mut stream);
-                            n.rpc_counters.record_request(0);
-                            active_c.fetch_sub(1, Ordering::Relaxed);
-                        });
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
+        let handle = spawn_accept_loop(
+            self.name(),
+            self.listen_addr,
+            MAX_CONCURRENT_CONNS,
+            SOCKET_IO_TIMEOUT,
+            ACCEPT_IDLE_SLEEP,
+            self.shutdown.clone(),
+            move |mut stream, _| {
+                let _ = srv.serve_one(&mut stream);
+                node.rpc_counters.record_request(0);
+            },
+        )?;
+        log_info(&format!("gRPC listening on {}", self.listen_addr));
+        self.handles.push(handle);
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), CoreError> {
+        join_handles(&mut self.handles);
         Ok(())
     }
 }
@@ -292,6 +346,7 @@ impl<S: KeyValueStore + 'static> Service for GrpcService<S> {
 struct PerfMonitorService<S: KeyValueStore + 'static> {
     node: Arc<JiopadNode<S>>,
     shutdown: ShutdownSignal,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl<S: KeyValueStore + 'static> Service for PerfMonitorService<S> {
@@ -302,46 +357,57 @@ impl<S: KeyValueStore + 'static> Service for PerfMonitorService<S> {
     fn start(&mut self) -> Result<(), CoreError> {
         let node = Arc::clone(&self.node);
         let shutdown = self.shutdown.clone();
-        thread::spawn(move || {
-            let mut last_daa = 0u64;
-            while !shutdown.is_triggered() {
-                thread::sleep(Duration::from_secs(10));
-                if shutdown.is_triggered() {
-                    break;
+        let handle = thread::Builder::new()
+            .name(self.name().to_string())
+            .spawn(move || {
+                let mut last_daa = 0u64;
+                while !shutdown.is_triggered() {
+                    // Poll shutdown frequently so `stop()` returns promptly.
+                    for _ in 0..100 {
+                        if shutdown.is_triggered() {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    if let Ok(dag) = node.rpc.get_block_dag_info() {
+                        let mempool_len = node.mempool.read().map(|m| m.len() as u64).unwrap_or(0);
+                        let peers = node.connection_manager.peer_count() as u64;
+                        let snap = node
+                            .perf
+                            .snapshot(mempool_len, peers, dag.virtual_daa_score);
+                        let delta = dag.virtual_daa_score.saturating_sub(last_daa);
+                        last_daa = dag.virtual_daa_score;
+                        let bps = delta as f64 / 10.0;
+                        let supply_jio = node
+                            .utxo_index
+                            .as_ref()
+                            .map(|idx| idx.get_circulating_supply() as f64 / SOMPI_PER_JIO as f64)
+                            .unwrap_or(0.0);
+                        log_info(&format!(
+                            "Processed {} blocks in the last 10s ({:.2} bps, daa_score={}, tips={}, bits={:#010x}, supply={:.2} JIO, mempool={}, peers={}, rpc_reqs={})",
+                            delta,
+                            bps,
+                            snap.virtual_daa_score,
+                            dag.tip_hashes.len(),
+                            dag.difficulty_bits,
+                            supply_jio,
+                            snap.mempool_size,
+                            snap.peer_count,
+                            node.rpc_counters.snapshot().requests
+                        ));
+                    }
                 }
-                if let Ok(dag) = node.rpc.get_block_dag_info() {
-                    let mempool_len = node.mempool.read().map(|m| m.len() as u64).unwrap_or(0);
-                    let peers = node.connection_manager.peer_count() as u64;
-                    let snap = node
-                        .perf
-                        .snapshot(mempool_len, peers, dag.virtual_daa_score);
-                    let delta = dag.virtual_daa_score.saturating_sub(last_daa);
-                    last_daa = dag.virtual_daa_score;
-                    let bps = delta as f64 / 10.0;
-                    let supply_jio = node
-                        .utxo_index
-                        .as_ref()
-                        .map(|idx| idx.get_circulating_supply() as f64 / SOMPI_PER_JIO as f64)
-                        .unwrap_or(0.0);
-                    log_info(&format!(
-                        "Processed {} blocks in the last 10s ({:.2} bps, daa_score={}, tips={}, bits={:#010x}, supply={:.2} JIO, mempool={}, peers={}, rpc_reqs={})",
-                        delta,
-                        bps,
-                        snap.virtual_daa_score,
-                        dag.tip_hashes.len(),
-                        dag.difficulty_bits,
-                        supply_jio,
-                        snap.mempool_size,
-                        snap.peer_count,
-                        node.rpc_counters.snapshot().requests
-                    ));
-                }
-            }
-        });
+            })
+            .map_err(|e| CoreError::ServiceFailed {
+                service: self.name().to_string(),
+                reason: e.to_string(),
+            })?;
+        self.handles.push(handle);
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), CoreError> {
+        join_handles(&mut self.handles);
         Ok(())
     }
 }
@@ -349,6 +415,7 @@ impl<S: KeyValueStore + 'static> Service for PerfMonitorService<S> {
 struct BlockEventLoggerService<S: KeyValueStore + 'static> {
     node: Arc<JiopadNode<S>>,
     shutdown: ShutdownSignal,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl<S: KeyValueStore + 'static> Service for BlockEventLoggerService<S> {
@@ -360,53 +427,63 @@ impl<S: KeyValueStore + 'static> Service for BlockEventLoggerService<S> {
         let node = Arc::clone(&self.node);
         let shutdown = self.shutdown.clone();
         let (sub_id, rx) = node.notifier.subscribe(Scope::BlockAdded, 256);
-        thread::spawn(move || {
-            while !shutdown.is_triggered() {
-                match rx.try_recv() {
-                    Ok(Notification::BlockAdded { hash }) => {
-                        let (daa, txs, reward_jio) = match node.rpc.get_block(GetBlockRequest {
-                            hash,
-                            include_transactions: true,
-                        }) {
-                            Ok(resp) => match resp.block {
-                                Some(b) => {
-                                    let reward: u64 = b
-                                        .transactions
-                                        .first()
-                                        .map(|tx| tx.outputs.iter().map(|o| o.value).sum())
-                                        .unwrap_or(0);
-                                    (
-                                        b.header.daa_score,
-                                        b.transactions.len(),
-                                        reward as f64 / SOMPI_PER_JIO as f64,
-                                    )
-                                }
-                                None => (0, 0, 0.0),
-                            },
-                            Err(_) => (0, 0, 0.0),
-                        };
-                        let supply_jio = node
-                            .utxo_index
-                            .as_ref()
-                            .map(|idx| idx.get_circulating_supply() as f64 / SOMPI_PER_JIO as f64)
-                            .unwrap_or(0.0);
-                        log_info(&format!(
-                            "Accepted block {hash} (daa_score={daa}, txs={txs}, coinbase={reward_jio:.2} JIO, supply={supply_jio:.2} JIO)"
-                        ));
+        let handle = thread::Builder::new()
+            .name(self.name().to_string())
+            .spawn(move || {
+                while !shutdown.is_triggered() {
+                    match rx.try_recv() {
+                        Ok(Notification::BlockAdded { hash }) => {
+                            let (daa, txs, reward_jio) = match node.rpc.get_block(GetBlockRequest {
+                                hash,
+                                include_transactions: true,
+                            }) {
+                                Ok(resp) => match resp.block {
+                                    Some(b) => {
+                                        let reward: u64 = b
+                                            .transactions
+                                            .first()
+                                            .map(|tx| tx.outputs.iter().map(|o| o.value).sum())
+                                            .unwrap_or(0);
+                                        (
+                                            b.header.daa_score,
+                                            b.transactions.len(),
+                                            reward as f64 / SOMPI_PER_JIO as f64,
+                                        )
+                                    }
+                                    None => (0, 0, 0.0),
+                                },
+                                Err(_) => (0, 0, 0.0),
+                            };
+                            let supply_jio = node
+                                .utxo_index
+                                .as_ref()
+                                .map(|idx| {
+                                    idx.get_circulating_supply() as f64 / SOMPI_PER_JIO as f64
+                                })
+                                .unwrap_or(0.0);
+                            log_info(&format!(
+                                "Accepted block {hash} (daa_score={daa}, txs={txs}, coinbase={reward_jio:.2} JIO, supply={supply_jio:.2} JIO)"
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(jio_utils::channel::ChannelError::Empty) => {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(_) => break,
                     }
-                    Ok(_) => {}
-                    Err(jio_utils::channel::ChannelError::Empty) => {
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(jio_utils::channel::ChannelError::Closed) | Err(_) => break,
                 }
-            }
-            node.notifier.unsubscribe(sub_id);
-        });
+                node.notifier.unsubscribe(sub_id);
+            })
+            .map_err(|e| CoreError::ServiceFailed {
+                service: self.name().to_string(),
+                reason: e.to_string(),
+            })?;
+        self.handles.push(handle);
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), CoreError> {
+        join_handles(&mut self.handles);
         Ok(())
     }
 }
@@ -415,6 +492,7 @@ struct CpuMinerService<S: KeyValueStore + 'static> {
     node: Arc<JiopadNode<S>>,
     prefix: Prefix,
     shutdown: ShutdownSignal,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl<S: KeyValueStore + 'static> Service for CpuMinerService<S> {
@@ -427,29 +505,37 @@ impl<S: KeyValueStore + 'static> Service for CpuMinerService<S> {
         let shutdown = self.shutdown.clone();
         let miner_addr = Address::from_pq_pubkey(self.prefix, 0x02, b"jiopad-miner").encode();
         log_info(&format!("CPU miner enabled (pay_address={miner_addr})"));
-        thread::spawn(move || {
-            while !shutdown.is_triggered() {
-                match miner_node.mine_one_block(&miner_addr, 250_000) {
-                    Ok(Some(hash)) => {
-                        let daa = miner_node
-                            .rpc
-                            .get_block_dag_info()
-                            .map(|d| d.virtual_daa_score)
-                            .unwrap_or(0);
-                        log_info(&format!(
-                            "Accepted block {hash} via CPU miner (daa_score={daa})"
-                        ));
+        let handle = thread::Builder::new()
+            .name(self.name().to_string())
+            .spawn(move || {
+                while !shutdown.is_triggered() {
+                    match miner_node.mine_one_block(&miner_addr, 250_000) {
+                        Ok(Some(hash)) => {
+                            let daa = miner_node
+                                .rpc
+                                .get_block_dag_info()
+                                .map(|d| d.virtual_daa_score)
+                                .unwrap_or(0);
+                            log_info(&format!(
+                                "Accepted block {hash} via CPU miner (daa_score={daa})"
+                            ));
+                        }
+                        Ok(None) => {}
+                        Err(err) => log_info(&format!("CPU miner error: {err}")),
                     }
-                    Ok(None) => {}
-                    Err(err) => log_info(&format!("CPU miner error: {err}")),
+                    thread::sleep(Duration::from_millis(500));
                 }
-                thread::sleep(Duration::from_millis(500));
-            }
-        });
+            })
+            .map_err(|e| CoreError::ServiceFailed {
+                service: self.name().to_string(),
+                reason: e.to_string(),
+            })?;
+        self.handles.push(handle);
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), CoreError> {
+        join_handles(&mut self.handles);
         Ok(())
     }
 }
@@ -467,12 +553,14 @@ pub fn bind_rpc<S: KeyValueStore + 'static>(
         server: Arc::new(GrpcServer::new(Arc::clone(&rpc))),
         node: Arc::clone(node),
         shutdown: shutdown.clone(),
+        handles: Vec::new(),
     }));
     core.bind_service(Box::new(WrpcService {
         listen_addr: args.rpc_listen,
         server: Arc::new(WrpcServer::new(rpc, WrpcEncoding::Json)),
         node: Arc::clone(node),
         shutdown,
+        handles: Vec::new(),
     }));
 }
 
@@ -503,21 +591,25 @@ fn build_core_for_node<S: KeyValueStore + 'static>(
         connect_peers: args.connect_peers.clone(),
         node: Arc::clone(&node),
         shutdown: shutdown.clone(),
+        handles: Vec::new(),
     }));
     bind_rpc(&mut core, args, &node);
     if let Some(listen_addr) = args.health_listen {
         core.bind_service(Box::new(HttpHealthService {
             listen_addr,
             shutdown: shutdown.clone(),
+            handles: Vec::new(),
         }));
     }
     core.bind_service(Box::new(BlockEventLoggerService {
         node: Arc::clone(&node),
         shutdown: shutdown.clone(),
+        handles: Vec::new(),
     }));
     core.bind_service(Box::new(PerfMonitorService {
         node: Arc::clone(&node),
         shutdown: shutdown.clone(),
+        handles: Vec::new(),
     }));
     if args.mine {
         let prefix = match args.network.network_type {
@@ -528,6 +620,7 @@ fn build_core_for_node<S: KeyValueStore + 'static>(
             node,
             prefix,
             shutdown,
+            handles: Vec::new(),
         }));
     }
 
@@ -556,6 +649,7 @@ pub fn create_core(args: &Args) -> Result<Core, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn create_core_starts_and_stops_all_services_cleanly() {
@@ -574,5 +668,39 @@ mod tests {
         core.start().unwrap();
         core.stop().unwrap();
     }
-}
 
+    #[test]
+    fn health_request_line_parsing_handles_queries_and_fragments() {
+        struct Fragmented<'a> {
+            chunks: &'a [&'a [u8]],
+            idx: usize,
+        }
+        impl Read for Fragmented<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some(chunk) = self.chunks.get(self.idx) else {
+                    return Ok(0);
+                };
+                self.idx += 1;
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                Ok(n)
+            }
+        }
+
+        let mut req = Fragmented {
+            chunks: &[b"GET /hea", b"lth?verbose=1 HTTP/1.1\r\n", b"Host: x\r\n\r\n"],
+            idx: 0,
+        };
+        let line = read_http_request_line(&mut req);
+        assert_eq!(health_response(&line).0, "200 OK");
+        assert_eq!(
+            health_response(&read_http_request_line(&mut Cursor::new(
+                b"GET /health\r\n"
+            )))
+            .0,
+            "200 OK"
+        );
+        assert_eq!(health_response("GET /nope HTTP/1.1").0, "404 Not Found");
+        assert_eq!(health_response("POST /health HTTP/1.1").0, "404 Not Found");
+    }
+}

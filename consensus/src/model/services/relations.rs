@@ -9,9 +9,17 @@ use jio_hashes::Hash;
 use crate::model::stores::relations::DbRelationsStore;
 
 /// Thread-safe query service over [`DbRelationsStore`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RelationsService<S: KeyValueStore> {
     store: Arc<DbRelationsStore<S>>,
+}
+
+impl<S: KeyValueStore> Clone for RelationsService<S> {
+    fn clone(&self) -> Self {
+        Self {
+            store: Arc::clone(&self.store),
+        }
+    }
 }
 
 impl<S: KeyValueStore> RelationsService<S> {

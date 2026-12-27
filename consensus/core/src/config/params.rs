@@ -282,6 +282,23 @@ impl From<NetworkType> for Params {
     }
 }
 
+impl Params {
+    /// Fallibly resolves [`Params`] for a [`NetworkId`] without panicking on unsupported testnet suffixes.
+    pub fn try_from_network_id(value: NetworkId) -> Result<Self, &'static str> {
+        match value.network_type {
+            NetworkType::Mainnet => Ok(MAINNET_PARAMS),
+            NetworkType::Testnet => match value.suffix {
+                Some(10) => Ok(TESTNET_PARAMS),
+                Some(11) => Ok(TESTNET11_PARAMS),
+                Some(_) => Err("testnet suffix is not supported"),
+                None => Err("testnet suffix not provided"),
+            },
+            NetworkType::Devnet => Ok(DEVNET_PARAMS),
+            NetworkType::Simnet => Ok(SIMNET_PARAMS),
+        }
+    }
+}
+
 impl From<NetworkId> for Params {
     fn from(value: NetworkId) -> Self {
         match value.network_type {

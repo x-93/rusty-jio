@@ -123,7 +123,7 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
         let ordered_mergeset =
             self.ordered_mergeset_without_selected_parent(selected_parent, parents);
 
-        for blue_candidate in ordered_mergeset.iter().cloned() {
+        for blue_candidate in ordered_mergeset.iter().copied() {
             let coloring = self.check_blue_candidate(&new_block_data, blue_candidate);
 
             if let ColoringOutput::Blue(blue_anticone_size, blues_anticone_sizes) = coloring {
@@ -140,7 +140,7 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
         let added_blue_work: BlueWorkType = new_block_data
             .mergeset_blues
             .iter()
-            .cloned()
+            .copied()
             .map(|hash| {
                 if hash.is_origin() {
                     0.into()
@@ -193,27 +193,18 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
                 continue;
             }
 
-            candidate_blues_anticone_sizes
-                .insert(block, self.blue_anticone_size(block, new_block_data));
+            let anticone_size = self.blue_anticone_size(block, new_block_data);
+            candidate_blues_anticone_sizes.insert(block, anticone_size);
 
             *candidate_blue_anticone_size += 1;
-            if *candidate_blue_anticone_size > self.k {
-                // k-cluster violation: The candidate's blue anticone exceeded k
+            if *candidate_blue_anticone_size > self.k || anticone_size == self.k {
+                // k-cluster violation: either candidate's blue anticone exceeded k, or a blue
+                // block in candidate's anticone already has k blue blocks in its own anticone.
                 return ColoringState::Red;
             }
 
-            if *candidate_blues_anticone_sizes.get(&block).unwrap() == self.k {
-                // k-cluster violation: A block in candidate's blue anticone already
-                // has k blue blocks in its own anticone
-                return ColoringState::Red;
-            }
-
-            // This is a sanity check that validates that a blue
-            // block's blue anticone is not already larger than K.
-            assert!(
-                *candidate_blues_anticone_sizes.get(&block).unwrap() <= self.k,
-                "found blue anticone larger than K"
-            );
+            // Sanity check that a blue block's blue anticone is not already larger than K.
+            debug_assert!(anticone_size <= self.k, "found blue anticone larger than K");
         }
 
         ColoringState::Pending
@@ -222,7 +213,7 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
     /// Returns the blue anticone size of `block` from the worldview of `context`.
     /// Expects `block` to be in the blue set of `context`
     fn blue_anticone_size(&self, block: Hash, context: &GhostdagData) -> KType {
-        let mut current_blues_anticone_sizes = HashKTypeMap::clone(&context.blues_anticone_sizes);
+        let mut current_blues_anticone_sizes = Arc::clone(&context.blues_anticone_sizes);
         let mut current_selected_parent = context.selected_parent;
         loop {
             if let Some(size) = current_blues_anticone_sizes.get(&block) {

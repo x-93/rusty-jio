@@ -57,8 +57,10 @@ impl<S: KeyValueStore> AddressManager<S> {
     pub fn add_addresses(&self, addrs: &[SocketAddr]) -> Result<usize, AddressManagerError> {
         let mut added = 0usize;
         for &addr in addrs {
-            if self.add_address(addr).is_ok() {
-                added += 1;
+            match self.add_address(addr) {
+                Ok(()) => added += 1,
+                Err(AddressManagerError::Banned(_)) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(added)
@@ -129,12 +131,20 @@ impl<S: KeyValueStore> AddressManager<S> {
 
     pub fn get_addresses(&self, limit: usize) -> Result<Vec<SocketAddr>, AddressManagerError> {
         let now = unix_now_ms();
+        let mut active_bans = std::collections::HashSet::new();
+        for (ip, rec) in self.banned.all()? {
+            if rec.banned_until_ms > now {
+                active_bans.insert(ip);
+            } else {
+                self.banned.unban(ip)?;
+            }
+        }
         let mut entries = self.addresses.all()?;
         entries.sort_by_key(|a| std::cmp::Reverse(a.last_seen_ms));
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(limit.min(entries.len()));
         for entry in entries {
             let addr = entry.to_socket_addr();
-            if !self.is_banned_at(addr.ip(), now)? {
+            if !active_bans.contains(&addr.ip()) {
                 out.push(addr);
                 if out.len() >= limit {
                     break;

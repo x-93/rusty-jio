@@ -1,7 +1,8 @@
 //! Post-quantum authenticated FIFO queue set commitment (`QuHash`).
 //!
 //! Provides a purely hash-based incremental set commitment backed by domain-separated BLAKE3:
-//! - Worst-case $O(1)$ per insertion and deletion (bounded queue-head inspections).
+//! - Amortized $O(1)$ per insertion and deletion (bounded queue-head inspections with a fallback
+//!   compaction loop that can be $O(n)$ when live entries cluster ahead of dead tombstones).
 //! - Queue length strictly bounded by $2n$ for $n$ live entries under arbitrary churn.
 //! - Zero algebraic/discrete-log assumptions (immune to Shor's algorithm).
 
@@ -151,7 +152,8 @@ impl QuHash {
         self.remove_digest(&digest)
     }
 
-    /// Tombstones `digest` and runs bounded head cleanup/rotation in $O(1)$ worst-case.
+    /// Tombstones `digest` and runs head cleanup/rotation (amortized $O(1)$; may rotate up to
+    /// $O(n)$ live entries if the fallback loop must restore the $\le 2n$ queue bound).
     pub fn remove_digest(&mut self, digest: &Hash) -> Result<(), QuHashError> {
         let Some(seq) = self.live_index.remove(digest) else {
             return Err(QuHashError::MissingElement(*digest));
@@ -292,7 +294,7 @@ impl QuHash {
         }
 
         // Preserve strict <= 2n queue size bound if leading dead slots were exposed on the final step.
-        while self.slots.len() > self.live_index.len() * 2 {
+        while self.slots.len() > self.live_index.len().saturating_mul(2) {
             let Some(&front) = self.slots.front() else {
                 break;
             };

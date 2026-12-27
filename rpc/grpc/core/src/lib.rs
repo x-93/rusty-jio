@@ -46,6 +46,8 @@ pub fn write_grpc_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), 
     Ok(())
 }
 
+const INITIAL_FRAME_CAP: usize = 64 * 1024;
+
 pub fn read_grpc_frame<R: Read>(reader: &mut R) -> Result<Vec<u8>, GrpcError> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf)?;
@@ -53,7 +55,38 @@ pub fn read_grpc_frame<R: Read>(reader: &mut R) -> Result<Vec<u8>, GrpcError> {
     if len > MAX_GRPC_FRAME_BYTES {
         return Err(GrpcError::FrameTooLarge(len));
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
+    let mut buf = Vec::with_capacity(len.min(INITIAL_FRAME_CAP));
+    let read = reader.by_ref().take(len as u64).read_to_end(&mut buf)?;
+    if read != len {
+        return Err(GrpcError::Io(std::io::Error::from(
+            std::io::ErrorKind::UnexpectedEof,
+        )));
+    }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_grpc_frame_rejects_truncated_max_length_header() {
+        let len = (MAX_GRPC_FRAME_BYTES as u32).to_le_bytes();
+        let mut cursor = Cursor::new(len);
+        let err = read_grpc_frame(&mut cursor).unwrap_err();
+        assert!(matches!(
+            err,
+            GrpcError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
+    fn grpc_frame_round_trip() {
+        let payload = b"hello-grpc";
+        let mut wire = Vec::new();
+        write_grpc_frame(&mut wire, payload).unwrap();
+        let decoded = read_grpc_frame(&mut Cursor::new(wire)).unwrap();
+        assert_eq!(decoded, payload);
+    }
 }

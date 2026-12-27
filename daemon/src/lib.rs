@@ -5,6 +5,10 @@ pub mod cpu_miner;
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+const P2P_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const P2P_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 use jio_addressmanager::AddressManager;
 use jio_connectionmanager::{ConnectionConfig, ConnectionManager};
@@ -46,6 +50,12 @@ pub enum DaemonError {
     Rpc(#[from] jio_rpc_core::RpcError),
     #[error("miner error: {0}")]
     Miner(#[from] crate::cpu_miner::MinerError),
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("p2p error: {0}")]
+    P2p(#[from] jio_p2p::common::P2pError),
+    #[error("connection manager error: {0}")]
+    ConnectionManager(#[from] jio_connectionmanager::ConnectionManagerError),
 }
 
 #[derive(Clone, Debug)]
@@ -183,7 +193,22 @@ impl<S: KeyValueStore> JiopadNode<S> {
         peer_addr: SocketAddr,
         is_outbound: bool,
         outcome: jio_p2p::handshake::HandshakeOutcome,
-    ) -> Result<(), String> {
+    ) -> Result<(), DaemonError> {
+        struct PeerGuard<'a, S: KeyValueStore> {
+            node: &'a JiopadNode<S>,
+            addr: SocketAddr,
+            registered_conn: bool,
+        }
+
+        impl<S: KeyValueStore> Drop for PeerGuard<'_, S> {
+            fn drop(&mut self) {
+                self.node.hub.unregister_peer(self.addr);
+                if self.registered_conn {
+                    self.node.connection_manager.unregister_peer(self.addr);
+                }
+            }
+        }
+
         let peer = Peer::new(
             peer_addr,
             outcome.negotiated_version,
@@ -191,34 +216,31 @@ impl<S: KeyValueStore> JiopadNode<S> {
             is_outbound,
             outcome.peer_version.services,
         );
-        self.hub
-            .register_peer(peer)
-            .map_err(|e| format!("hub register failed: {e}"))?;
-        if let Err(e) = self.connection_manager.register_peer(
+        self.hub.register_peer(peer)?;
+        let mut guard = PeerGuard {
+            node: self,
+            addr: peer_addr,
+            registered_conn: false,
+        };
+        self.connection_manager.register_peer(
             peer_addr,
             is_outbound,
             outcome.peer_version.user_agent,
             outcome.negotiated_version as u32,
-        ) {
-            self.hub.unregister_peer(peer_addr);
-            return Err(format!("connection manager rejected peer: {e}"));
-        }
+        )?;
+        guard.registered_conn = true;
 
         let router = V6FlowRouter::new(Arc::clone(&self.flow_context), peer_addr);
-        while let Ok(msg) = read_frame(stream) {
-            match router.handle_message(msg) {
-                Ok(replies) => {
-                    for reply in replies {
-                        if write_frame(stream, &reply).is_err() {
-                            break;
-                        }
-                    }
+        'peer: while let Ok(msg) = read_frame(stream) {
+            let Ok(replies) = router.handle_message(msg) else {
+                break;
+            };
+            for reply in replies {
+                if write_frame(stream, &reply).is_err() {
+                    break 'peer;
                 }
-                Err(_) => break,
             }
         }
-        self.hub.unregister_peer(peer_addr);
-        self.connection_manager.unregister_peer(peer_addr);
         Ok(())
     }
 
@@ -227,18 +249,17 @@ impl<S: KeyValueStore> JiopadNode<S> {
         &self,
         stream: &mut TcpStream,
         peer_addr: SocketAddr,
-    ) -> Result<(), String> {
-        let outcome = perform_responder_handshake(stream, &self.local_version())
-            .map_err(|e| format!("p2p handshake failed: {e}"))?;
+    ) -> Result<(), DaemonError> {
+        let outcome = perform_responder_handshake(stream, &self.local_version())?;
         self.run_peer_flow_loop(stream, peer_addr, false, outcome)
     }
 
     /// Connects to an outbound P2P peer using [`perform_initiator_handshake`] and runs [`V6FlowRouter`].
-    pub fn connect_p2p_peer(&self, peer_addr: SocketAddr) -> Result<(), String> {
-        let mut stream =
-            TcpStream::connect(peer_addr).map_err(|e| format!("p2p connect failed: {e}"))?;
-        let outcome = perform_initiator_handshake(&mut stream, &self.local_version())
-            .map_err(|e| format!("p2p outbound handshake failed: {e}"))?;
+    pub fn connect_p2p_peer(&self, peer_addr: SocketAddr) -> Result<(), DaemonError> {
+        let mut stream = TcpStream::connect_timeout(&peer_addr, P2P_CONNECT_TIMEOUT)?;
+        let _ = stream.set_read_timeout(Some(P2P_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(P2P_IO_TIMEOUT));
+        let outcome = perform_initiator_handshake(&mut stream, &self.local_version())?;
         self.run_peer_flow_loop(&mut stream, peer_addr, true, outcome)
     }
 

@@ -53,4 +53,27 @@ impl<S: KeyValueStore> DbBannedAddressStore<S> {
             None => Ok(None),
         }
     }
+
+    pub fn all(&self) -> Result<Vec<(IpAddr, BanRecord)>, DbError> {
+        let prefix = [DatabaseStorePrefixes::BannedAddresses.into()];
+        let rows = self.store.prefix_scan(&prefix)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (k, v) in rows {
+            if let Some(ip) = decode_ip_key(&k) {
+                let rec = borsh::from_slice(&v).map_err(|e| DbError::Backend(e.to_string()))?;
+                out.push((ip, rec));
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn decode_ip_key(key: &[u8]) -> Option<IpAddr> {
+    if key.len() != 17 {
+        return None;
+    }
+    let mut octets = [0u8; 16];
+    octets.copy_from_slice(&key[1..17]);
+    let v6 = std::net::Ipv6Addr::from(octets);
+    Some(v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4))
 }

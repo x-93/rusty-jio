@@ -11,7 +11,6 @@ use parking_lot::RwLock;
 pub enum MemMode {
     Bytes,
     Units,
-    Undefined,
 }
 
 /// The contract for estimating deep memory size owned by this object. Implementors
@@ -31,7 +30,6 @@ pub trait MemSizeEstimator {
         match mem_mode {
             MemMode::Bytes => self.estimate_mem_bytes(),
             MemMode::Units => self.estimate_mem_units(),
-            MemMode::Undefined => unimplemented!(),
         }
     }
 

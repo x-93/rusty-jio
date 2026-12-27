@@ -219,7 +219,7 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
     ) -> Result<(u64, u64), ConsensusError> {
         let vs = self
             .get_virtual_state()?
-            .ok_or_else(|| ConsensusError::Core(ConsensusCoreError::MissingParents))?;
+            .ok_or(ConsensusError::Core(ConsensusCoreError::MissingParents))?;
         let next_daa = vs.daa_score.saturating_add(1);
         let pop = jio_consensus_core::utxo::utxo_view::populate_tx_from_view(&*self.utxo_set, tx)
             .map_err(|e| {

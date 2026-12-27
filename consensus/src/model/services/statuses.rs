@@ -10,9 +10,17 @@ use jio_hashes::Hash;
 use crate::model::stores::statuses::DbStatusesStore;
 
 /// Thread-safe query/update service over [`DbStatusesStore`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct StatusesService<S: KeyValueStore> {
     store: Arc<DbStatusesStore<S>>,
+}
+
+impl<S: KeyValueStore> Clone for StatusesService<S> {
+    fn clone(&self) -> Self {
+        Self {
+            store: Arc::clone(&self.store),
+        }
+    }
 }
 
 impl<S: KeyValueStore> StatusesService<S> {
