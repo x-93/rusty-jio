@@ -11,8 +11,8 @@ use crate::processes::reachability::inquirer::ReachabilityInquirer;
 
 /// Read/query trait for DAG reachability checks.
 pub trait ReachabilityService {
-    /// Returns `true` if `ancestor` is a DAG ancestor of `descendant`.
-    fn is_dag_ancestor_of(&self, ancestor: Hash, descendant: Hash) -> bool;
+    /// Returns `true` if `ancestor` is a DAG ancestor of `descendant`, propagating store errors.
+    fn is_dag_ancestor_of(&self, ancestor: Hash, descendant: Hash) -> Result<bool, DbError>;
 }
 
 /// Thread-safe read/query service over [`DbReachabilityStore`].
@@ -52,25 +52,19 @@ impl<S: KeyValueStore> DbReachabilityService<S> {
 }
 
 impl<S: KeyValueStore> ReachabilityService for DbReachabilityService<S> {
-    fn is_dag_ancestor_of(&self, ancestor: Hash, descendant: Hash) -> bool {
-        ReachabilityInquirer::new(&*self.store)
-            .is_dag_ancestor_of(ancestor, descendant)
-            .unwrap_or(false)
+    fn is_dag_ancestor_of(&self, ancestor: Hash, descendant: Hash) -> Result<bool, DbError> {
+        ReachabilityInquirer::new(&*self.store).is_dag_ancestor_of(ancestor, descendant)
     }
 }
 
 impl<S: KeyValueStore> ReachabilityService for &DbReachabilityStore<S> {
-    fn is_dag_ancestor_of(&self, ancestor: Hash, descendant: Hash) -> bool {
-        ReachabilityInquirer::new(*self)
-            .is_dag_ancestor_of(ancestor, descendant)
-            .unwrap_or(false)
+    fn is_dag_ancestor_of(&self, ancestor: Hash, descendant: Hash) -> Result<bool, DbError> {
+        ReachabilityInquirer::new(*self).is_dag_ancestor_of(ancestor, descendant)
     }
 }
 
 impl<S: KeyValueStore> ReachabilityService for Arc<DbReachabilityStore<S>> {
-    fn is_dag_ancestor_of(&self, ancestor: Hash, descendant: Hash) -> bool {
-        ReachabilityInquirer::new(&**self)
-            .is_dag_ancestor_of(ancestor, descendant)
-            .unwrap_or(false)
+    fn is_dag_ancestor_of(&self, ancestor: Hash, descendant: Hash) -> Result<bool, DbError> {
+        ReachabilityInquirer::new(&**self).is_dag_ancestor_of(ancestor, descendant)
     }
 }

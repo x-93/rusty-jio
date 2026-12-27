@@ -33,5 +33,9 @@ k256.workspace = true
 name = "hash_benchmarks"
 harness = false
 
+[[bench]]
+name = "dag_benchmarks"
+harness = false
+
 [lints]
 workspace = true

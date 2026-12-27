@@ -205,28 +205,24 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
             .mempool
             .read()
             .map_err(|_| RpcError::Internal("mempool lock poisoned".into()))?;
-        let block_work = self.consensus_manager.engine().calc_block_work(vs.bits);
-        let (next_blue_work, overflow) = vs.ghostdag_data.blue_work.overflowing_add(block_work);
-        let blue_work = if overflow {
-            jio_consensus_core::BlueWorkType::MAX
-        } else {
-            next_blue_work
-        };
+        let next_daa_score = vs
+            .daa_score
+            .saturating_add(vs.ghostdag_data.mergeset_size().max(1) as u64);
         let block = build_block_template(
             &mempool,
             &BlockTemplateRequest {
                 parents: vs.parents,
                 timestamp_ms: unix_now_ms(),
                 bits: vs.bits,
-                daa_score: vs.daa_score.saturating_add(1),
-                blue_work,
-                blue_score: vs.ghostdag_data.blue_score.saturating_add(1),
+                daa_score: next_daa_score,
+                blue_work: vs.ghostdag_data.blue_work,
+                blue_score: vs.ghostdag_data.blue_score,
                 pruning_point: params.genesis.hash,
                 utxo_commitment: vs.utxo_commitment,
                 base_subsidy: self
                     .consensus_manager
                     .engine()
-                    .calc_block_subsidy(vs.daa_score.saturating_add(1)),
+                    .calc_block_subsidy(next_daa_score),
                 coinbase_data,
                 max_block_mass: params.max_block_mass,
             },
