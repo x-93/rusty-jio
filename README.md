@@ -123,6 +123,7 @@ Verified against [jiopad/src/args.rs](jiopad/src/args.rs):
 | `--health-listen <ADDR>` | disabled | Optional HTTP health server (`GET /` or `GET /health` → `200 OK`) |
 | `--connect`, `--addpeer <ADDR>` | none | Dial outbound P2P peer(s) on startup (repeatable) |
 | `--mine` | disabled | Enable built-in CPU miner |
+| `--mining-address`, `--miningaddr <ADDR>` | derived node address | Payout address passed to `GetBlockTemplate` when `--mine` is enabled (non-empty, `<= 128` bytes) |
 
 Default listen ports use a unique `rusty-jio` range (`26xxx`/`28xxx`, zero overlap with Kaspa) per selected network:
 
@@ -134,6 +135,58 @@ Default listen ports use a unique `rusty-jio` range (`26xxx`/`28xxx`, zero overl
 | Devnet (`--devnet`) | `26611` | `26610` | `28610` |
 
 > **Note:** Like Kaspa (`kaspad`), `deploy.dockerfile` and `docker-compose.yml` monitor node liveness via framed wRPC JSON `Ping` / `GetInfo` (4-byte little-endian length prefix + JSON `"Ping"` / `"GetInfo"`) rather than exposing an HTTP `/health` port. `docker-compose.yml` exposes host RPC ports strictly on `127.0.0.1` (`seed-1`: `26210`/`28210`, `seed-2`: `26220`/`28220`, `node-3`: `26230`/`28230`). The `--health-listen` CLI flag remains optional and disabled by default.
+
+---
+
+## External Miners & Mining Pools
+
+External miners and pool/stratum bridges connect to `jiopad` over either **wRPC (JSON)** (default `127.0.0.1:28110` mainnet, `28210` testnet, `28510` simnet, `28610` devnet) or **gRPC** (`26110`/`26210`/`26510`/`26610`). Always keep RPC bound to `127.0.0.1` or front external miner traffic with a TLS + authenticated proxy.
+
+### Framed wRPC JSON Wire Format
+
+Every TCP request and response uses a **4-byte little-endian `u32` length prefix** followed by UTF-8 JSON (max frame `16 MiB`, one request/response per connection):
+
+```text
+[len: u32 LE][utf-8 JSON RpcRequest or RpcResponse]
+```
+
+#### 1. `GetBlockTemplate`
+
+Request (`RpcRequest::GetBlockTemplate`):
+
+```json
+{"GetBlockTemplate":{"pay_address":"jiotest:...","extra_data":[]}}
+```
+
+Response (`RpcResponse::GetBlockTemplate`):
+
+```json
+{"GetBlockTemplate":{"block":{"header":{...},"transactions":[...]},"is_synced":true}}
+```
+
+#### 2. `SubmitBlock`
+
+Request (`RpcRequest::SubmitBlock`):
+
+```json
+{"SubmitBlock":{"block":{"header":{...},"transactions":[...]},"allow_non_daa_blocks":false}}
+```
+
+Response (`RpcResponse::SubmitBlock`):
+
+```json
+{"SubmitBlock":{"accepted":true,"hash":[...]}}
+```
+
+*(Field names verified against [rpc/core/src/model/mod.rs](rpc/core/src/model/mod.rs) and [rpc/core/src/model/block.rs](rpc/core/src/model/block.rs). On error, the server returns `{"Error":"..."}`.)*
+
+### Proof-of-Work Pipeline (`jio-pow`)
+
+When searching for a valid `header.nonce`, external miners evaluate the three-stage PoW defined in [consensus/pow/src/lib.rs](consensus/pow/src/lib.rs):
+
+1. **Stage 1 (`PowMidstate`):** Compute `pre_pow_hash = header.pre_pow_hash()`, initialize `PowMidstate::new(&pre_pow_hash)`, and finalize `(header.timestamp, nonce)` → `stage1`.
+2. **Stage 2 (`EpochScratchpad`):** Mix `stage1` through `MEMORY_MIX_ROUNDS` (`16`) sequential data-dependent ARX lookups into the **4 MiB** epoch scratchpad (`2^19` `u64` words generated via BLAKE3-XOF from the epoch seed) → `mixed`.
+3. **Stage 3 (`Matrix::heavy_hash`):** Multiply through the `pre_pow_hash`-derived `HeavyHash` matrix and compare little-endian `Uint256::from_le_bytes(pow.as_bytes()) <= Uint256::from_compact_target_bits(header.bits)`.
 
 ---
 

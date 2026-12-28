@@ -28,7 +28,7 @@ use jio_database::db::{DbEntries, KeyValueStore, WriteBatch};
 use jio_database::errors::DbError;
 use jio_hashes::Hash;
 use jio_pow::{EpochScratchpad, State as PowState};
-use jio_quhash::LtHash;
+use jio_quhash::QuHash384;
 use k256::schnorr::signature::Signer as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -40,8 +40,9 @@ use crate::processes::difficulty::calc_work;
 use super::errors::VirtualProcessorError;
 use super::test_block_builder::build_test_block;
 use super::{
-    VirtualParentCandidate, VirtualProcessor, compute_selected_chain_diff,
-    encode_utxo_for_lthash, pick_virtual_parents_ordered,
+    VirtualParentCandidate, VirtualProcessor, VirtualQuHashState, apply_utxo_diff_to_quhash384,
+    compute_selected_chain_diff, encode_utxo_for_quhash384, pick_virtual_parents_ordered,
+    quhash384_commit32,
 };
 
 const TEST_BITS: u32 = 0x207f_ffff;
@@ -145,12 +146,15 @@ fn genesis_header(params: &jio_consensus_core::config::params::Params) -> Header
     }
 }
 
-fn rebuilt_lthash<S: KeyValueStore>(engine: &ConsensusEngine<S>) -> Hash {
-    let mut lh = LtHash::new();
-    for (op, entry) in engine.utxo_set().entries().expect("entries") {
-        lh.add_bytes(&encode_utxo_for_lthash(&op, &entry));
-    }
-    Hash::from_bytes(lh.digest())
+fn verified_quhash384_commitment<S: KeyValueStore>(engine: &ConsensusEngine<S>) -> Hash {
+    let (digest, opening, entries) = engine.export_quhash384_snapshot().expect("snapshot");
+    let max_events = entries.len().saturating_mul(2);
+    assert!(
+        ConsensusEngine::<S>::verify_quhash384_snapshot(&digest, opening, &entries, max_events),
+        "QuHash384 snapshot opening failed verification"
+    );
+    assert_eq!(entries.into_iter().collect::<BTreeMap<_, _>>(), utxo_map(engine));
+    quhash384_commit32(&digest)
 }
 
 fn utxo_map<S: KeyValueStore>(
@@ -348,7 +352,7 @@ fn side_chain_block_does_not_mutate_utxo_set_or_quhash() {
     assert!(!engine.utxo_set().has_utxo(&side_op));
     let vs_after = engine.get_virtual_state().expect("vs").expect("present");
     assert_eq!(vs_after.utxo_commitment, vs_before.utxo_commitment);
-    assert_eq!(rebuilt_lthash(&engine), vs_before.utxo_commitment);
+    assert_eq!(verified_quhash384_commitment(&engine), vs_before.utxo_commitment);
     assert_eq!(engine.get_sink().expect("sink"), a2_hash);
 }
 
@@ -432,13 +436,17 @@ fn parallel_double_spend_resolves_deterministically_regardless_of_arrival_order(
     e2.submit_block(&block_b).expect("b e2");
     e2.submit_block(&block_a).expect("a e2");
 
-    // Both arrival orders must converge to the exact same canonical winner, UTXO set, and LtHash.
+    // Both arrival orders must converge to the exact same canonical winner, UTXO set, and QuHash384.
     assert_eq!(e1.get_sink().expect("sink1"), e2.get_sink().expect("sink2"));
     assert_eq!(utxo_map(&e1), utxo_map(&e2));
     let vs1 = e1.get_virtual_state().expect("vs1").expect("present");
     let vs2 = e2.get_virtual_state().expect("vs2").expect("present");
     assert_eq!(vs1.utxo_commitment, vs2.utxo_commitment);
-    assert_eq!(vs1.utxo_commitment, rebuilt_lthash(&e1));
+    assert_eq!(vs1.utxo_commitment, verified_quhash384_commitment(&e1));
+    let (d1, o1, _) = e1.export_quhash384_snapshot().expect("snap1");
+    let (d2, o2, _) = e2.export_quhash384_snapshot().expect("snap2");
+    assert_eq!(d1, d2);
+    assert_eq!(o1, o2);
 
     let a_live = e1.utxo_set().has_utxo(&out_a);
     let b_live = e1.utxo_set().has_utxo(&out_b);
@@ -561,7 +569,7 @@ fn reorg_rolls_back_old_branch_and_applies_heavier_branch_with_matching_quhash()
     let hash_s2 = engine.submit_block(&block_s2).expect("submit s2");
     assert_eq!(scans.load(Ordering::Relaxed), 0, "no prefix_scan during reorg submit_block(s2)");
 
-    // Reorg complete: S2 is sink, A-only UTXOs are rolled back, S2 UTXOs are live, LtHash matches.
+    // Reorg complete: S2 is sink, A-only UTXOs are rolled back, S2 UTXOs are live, QuHash384 matches.
     assert_eq!(engine.get_sink().expect("sink"), hash_s2);
     assert!(!engine.utxo_set().has_utxo(&out_a));
     assert!(!engine.utxo_set().has_utxo(&cb_a_op));
@@ -570,14 +578,14 @@ fn reorg_rolls_back_old_branch_and_applies_heavier_branch_with_matching_quhash()
     assert!(engine.utxo_set().has_utxo(&out_s2));
 
     let vs = engine.get_virtual_state().expect("vs").expect("present");
-    let expected_lh = rebuilt_lthash(&engine);
-    assert_eq!(vs.utxo_commitment, expected_lh);
+    let expected_qh = verified_quhash384_commitment(&engine);
+    assert_eq!(vs.utxo_commitment, expected_qh);
     assert_eq!(
         engine.utxo_commitment(&hash_s2).expect("s2 commitment"),
-        Some(expected_lh)
+        Some(expected_qh)
     );
 
-    // Building the winning branch directly from genesis must yield the exact same LtHash digest.
+    // Building the winning branch directly from genesis must yield the exact same QuHash384 digest and opening.
     let direct_engine = ConsensusEngine::new(params, MemoryStore::new()).expect("direct engine");
     direct_engine.submit_block(&seed_block).expect("direct seed");
     direct_engine.submit_block(&block_s).expect("direct s");
@@ -587,6 +595,10 @@ fn reorg_rolls_back_old_branch_and_applies_heavier_branch_with_matching_quhash()
         .expect("direct vs")
         .expect("direct vs present");
     assert_eq!(vs.utxo_commitment, direct_vs.utxo_commitment);
+    let (reorg_d, reorg_o, _) = engine.export_quhash384_snapshot().expect("reorg snap");
+    let (direct_d, direct_o, _) = direct_engine.export_quhash384_snapshot().expect("direct snap");
+    assert_eq!(reorg_d, direct_d);
+    assert_eq!(reorg_o, direct_o);
 }
 
 #[test]
@@ -763,7 +775,7 @@ fn lock_time_tx_arrival_order_determinism_under_competing_pmt_branches() {
     let vs1 = e1.get_virtual_state().expect("vs1").expect("vs1");
     let vs2 = e2.get_virtual_state().expect("vs2").expect("vs2");
     assert_eq!(vs1.utxo_commitment, vs2.utxo_commitment);
-    assert_eq!(vs1.utxo_commitment, rebuilt_lthash(&e1));
+    assert_eq!(vs1.utxo_commitment, verified_quhash384_commitment(&e1));
 }
 
 #[test]
@@ -804,8 +816,8 @@ fn missing_block_txs_or_utxo_diff_returns_missing_block_data_error() {
         mergeset_reds: Arc::new(Vec::new()),
         blues_anticone_sizes: Arc::new(BlockHashMap::new()),
     };
-    let lh_lock = std::sync::RwLock::new(LtHash::new());
-    let vp = VirtualProcessor::new(engine.storage(), &params, &lh_lock);
+    let qh_lock = std::sync::RwLock::new(VirtualQuHashState::new());
+    let vp = VirtualProcessor::new(engine.storage(), &params, &qh_lock);
     let err = vp
         .process_block_with_pruning_point(&b2, &gd_with_missing_mergeset, params.genesis.hash)
         .expect_err("missing mergeset block_txs must fail");
@@ -870,7 +882,10 @@ fn missing_block_txs_or_utxo_diff_returns_missing_block_data_error() {
 }
 
 #[test]
-fn lthash_canonical_encoding_matches_exact_field_layout() {
+fn quhash384_canonical_encoding_and_paper_ordering() {
+    use jio_consensus_core::utxo::utxo_diff::UtxoDiff;
+    use jio_quhash::quhash384::hash_element;
+
     let tx_id = Hash::from_bytes([0x11_u8; 32]);
     let op = TransactionOutpoint::new(tx_id, 0x0403_0201);
     let script = vec![0x20, 0xaa, 0xbb, 0xac];
@@ -881,7 +896,7 @@ fn lthash_canonical_encoding_matches_exact_field_layout() {
         true,
     );
 
-    let encoded = encode_utxo_for_lthash(&op, &entry);
+    let encoded = encode_utxo_for_quhash384(&op, &entry);
     let mut expected = Vec::new();
     expected.extend_from_slice(&[0x11_u8; 32]); // transaction_id (32B)
     expected.extend_from_slice(&0x0403_0201_u32.to_le_bytes()); // index (u32 LE)
@@ -892,6 +907,33 @@ fn lthash_canonical_encoding_matches_exact_field_layout() {
     expected.extend_from_slice(&(script.len() as u32).to_le_bytes()); // script len (u32 LE)
     expected.extend_from_slice(&script); // script bytes
     assert_eq!(encoded, expected);
+
+    // Paper §6.1: net removals ascending by outpoint, then net additions ascending by outpoint;
+    // identical (outpoint, entry) in both remove and add cancels out as a no-op.
+    let op_a = TransactionOutpoint::new(Hash::from_bytes([0x01; 32]), 0);
+    let op_b = TransactionOutpoint::new(Hash::from_bytes([0x02; 32]), 0);
+    let op_c = TransactionOutpoint::new(Hash::from_bytes([0x03; 32]), 0);
+    let e_a = UtxoEntry::new(10, ScriptPublicKey::new(0, vec![1]), 1, false);
+    let e_b = UtxoEntry::new(20, ScriptPublicKey::new(0, vec![2]), 1, false);
+    let e_c = UtxoEntry::new(30, ScriptPublicKey::new(0, vec![3]), 1, false);
+
+    let mut q_via_diff = QuHash384::new();
+    q_via_diff.insert_digest(hash_element(&encode_utxo_for_quhash384(&op_a, &e_a))).unwrap();
+    q_via_diff.insert_digest(hash_element(&encode_utxo_for_quhash384(&op_b, &e_b))).unwrap();
+
+    let mut q_manual = q_via_diff.clone();
+    // Manual Paper §6.1 order: remove op_a (op_b cancels out!), then add op_c.
+    q_manual.remove_digest(&hash_element(&encode_utxo_for_quhash384(&op_a, &e_a))).unwrap();
+    q_manual.insert_digest(hash_element(&encode_utxo_for_quhash384(&op_c, &e_c))).unwrap();
+
+    let mut diff = UtxoDiff::default();
+    diff.remove.insert(op_b, e_b.clone());
+    diff.add.insert(op_b, e_b);
+    diff.remove.insert(op_a, e_a);
+    diff.add.insert(op_c, e_c);
+    apply_utxo_diff_to_quhash384(&mut q_via_diff, &diff).unwrap();
+    assert_eq!(q_via_diff.commitment(), q_manual.commitment());
+    assert_eq!(q_via_diff.open(), q_manual.open());
 }
 
 #[test]
@@ -1022,7 +1064,7 @@ fn virtual_transition_commits_all_four_stores_in_single_write_batch() {
     let vs = engine.get_virtual_state().expect("vs").expect("present");
     assert_eq!(vs.ghostdag_data.selected_parent, b1_hash);
     assert_eq!(vs.daa_score, b1.header.daa_score);
-    assert_eq!(vs.utxo_commitment, rebuilt_lthash(&engine));
+    assert_eq!(vs.utxo_commitment, verified_quhash384_commitment(&engine));
     assert_eq!(
         engine.utxo_commitment(&b1_hash).expect("commitment"),
         Some(vs.utxo_commitment)

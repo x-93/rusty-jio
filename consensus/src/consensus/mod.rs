@@ -24,7 +24,8 @@ use jio_consensus_core::{
     header::Header,
     tx::{Transaction, TransactionOutpoint, UtxoEntry},
 };
-use jio_quhash::LtHash;
+use jio_quhash::quhash384::hash_element;
+use jio_quhash::{Digest384, QuHash384, QuHash384Opening};
 use jio_consensus_notify::notification::Notification;
 use jio_core::{CoreError, Service};
 
@@ -36,13 +37,17 @@ use crate::pipeline::header_processor::processor::HeaderProcessor;
 use crate::pipeline::monitor::PipelineMonitor;
 use crate::pipeline::pruning_processor::processor::PruningProcessor;
 use crate::pipeline::virtual_processor::{
-    VirtualProcessor, encode_utxo_for_lthash, seed_lthash_from_utxo_set,
+    VirtualProcessor, VirtualQuHashState, encode_utxo_for_quhash384, quhash384_commit32,
+    seed_quhash384_from_utxo_set,
 };
 use jio_database::{DbError, KeyValueStore};
 use jio_hashes::Hash;
 use jio_pow::EpochScratchpad;
 
 use crate::errors::ConsensusError;
+use crate::model::stores::{
+    PersistedQuHash384Opening, load_persisted_quhash384_opening, save_persisted_quhash384_opening,
+};
 use crate::model::stores::acceptance_data::DbAcceptanceDataStore;
 use crate::model::stores::block_transactions::DbBlockTransactionsStore;
 use crate::model::stores::ghostdag::{DbGhostdagStore, GhostdagData};
@@ -67,6 +72,13 @@ use crate::processes::reachability::tree::ReachabilityTree;
 /// Maximum number of 4 MiB PoW epoch scratchpads retained in RAM (16 MiB cap).
 const MAX_CACHED_EPOCHS: usize = 4;
 
+/// Point-in-time exported `QuHash384` snapshot tuple: `(digest384, opening, sorted_utxos)`.
+pub type QuHash384SnapshotExport = (
+    Digest384,
+    QuHash384Opening,
+    Vec<(TransactionOutpoint, UtxoEntry)>,
+);
+
 /// Stateful consensus engine backed by a [`KeyValueStore`].
 #[derive(Debug)]
 pub struct ConsensusEngine<S: KeyValueStore> {
@@ -86,7 +98,7 @@ pub struct ConsensusEngine<S: KeyValueStore> {
     utxo_commitments: Arc<DbUtxoMultisetsStore<S>>,
     utxo_set: Arc<DbUtxoSetStore<S>>,
     virtual_state: Arc<DbVirtualStateStore<S>>,
-    lthash: RwLock<LtHash>,
+    quhash: RwLock<VirtualQuHashState>,
     pruning_point_cache: RwLock<Hash>,
     epoch_cache: RwLock<VecDeque<(Hash, Arc<EpochScratchpad>)>>,
     deps_manager: Arc<DepsManager>,
@@ -135,12 +147,51 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
         let already_initialized =
             virtual_state.get()?.is_some() && headers.has(params.genesis.hash)?;
 
-        let lthash = if already_initialized {
-            seed_lthash_from_utxo_set(&utxo_set)?
+        let quhash = if already_initialized {
+            let existing_vs = virtual_state
+                .get()?
+                .ok_or_else(|| DbError::Backend("missing virtual_state on restart".to_string()))?;
+            match load_persisted_quhash384_opening(store.as_ref())? {
+                Some(persisted) => {
+                    let folded = quhash384_commit32(&persisted.digest);
+                    if folded != existing_vs.utxo_commitment {
+                        return Err(DbError::Backend(
+                            "persisted quhash384 opening commitment mismatch".to_string(),
+                        )
+                        .into());
+                    }
+                    let (_live, restored) = QuHash384::verify(&persisted.digest, persisted.opening)
+                        .map_err(|err| {
+                            DbError::Backend(format!("corrupted persisted quhash384 opening: {err}"))
+                        })?;
+                    let vsp = existing_vs.ghostdag_data.selected_parent;
+                    let mut state = VirtualQuHashState::from_seeded(restored);
+                    if let Some((vsp_digest, vsp_opening)) = persisted.vsp_checkpoint {
+                        let (_vsp_live, restored_vsp) =
+                            QuHash384::verify(&vsp_digest, vsp_opening).map_err(|err| {
+                                DbError::Backend(format!(
+                                    "corrupted persisted quhash384 vsp checkpoint: {err}"
+                                ))
+                            })?;
+                        state.insert_checkpoint(vsp, params.genesis.hash, restored_vsp);
+                    } else if vsp != Hash::ZERO && utxo_diffs.get(Hash::ZERO)?.is_none() {
+                        let cloned = state.virtual_state.clone();
+                        state.insert_checkpoint(vsp, params.genesis.hash, cloned);
+                    }
+                    state
+                }
+                None => VirtualQuHashState::from_seeded(seed_quhash384_from_utxo_set(&utxo_set)?),
+            }
         } else {
-            let empty_lthash = LtHash::new();
+            let empty_state = VirtualQuHashState::new();
             let genesis_gd = GhostdagData::default();
-            let genesis_utxo_commitment = Hash::from_bytes(empty_lthash.digest());
+            let genesis_digest = empty_state.virtual_state.commitment();
+            let genesis_utxo_commitment = quhash384_commit32(&genesis_digest);
+            let genesis_opening = PersistedQuHash384Opening {
+                digest: genesis_digest,
+                opening: empty_state.virtual_state.open(),
+                vsp_checkpoint: None,
+            };
 
             headers.insert(&genesis_block.header)?;
             statuses.set(params.genesis.hash, BlockStatus::StatusUTXOValid)?;
@@ -150,6 +201,7 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
             tips.set(&[params.genesis.hash])?;
             block_txs.insert(params.genesis.hash, &genesis_block.transactions)?;
             utxo_commitments.insert(params.genesis.hash, genesis_utxo_commitment)?;
+            save_persisted_quhash384_opening(store.as_ref(), &genesis_opening)?;
             virtual_state.set(&VirtualState {
                 parents: vec![params.genesis.hash],
                 daa_score: genesis_block.header.daa_score,
@@ -158,7 +210,7 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
                 ghostdag_data: genesis_gd,
                 utxo_commitment: genesis_utxo_commitment,
             })?;
-            empty_lthash
+            empty_state
         };
 
         let active_pruning_point = if already_initialized {
@@ -201,7 +253,7 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
             utxo_commitments,
             utxo_set,
             virtual_state,
-            lthash: RwLock::new(lthash),
+            quhash: RwLock::new(quhash),
             pruning_point_cache: RwLock::new(active_pruning_point),
             epoch_cache: RwLock::new(VecDeque::with_capacity(MAX_CACHED_EPOCHS)),
             deps_manager: Arc::new(DepsManager::new()),
@@ -302,24 +354,26 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
             .prune_finalized_block_bodies(active_pruning_point, max_to_prune)
     }
 
-    /// Exports a consistent point-in-time `(utxo_commitment, entries)` snapshot for IBD sync,
-    /// sorted deterministically by `(outpoint.transaction_id, outpoint.index)`.
-    pub fn export_utxo_snapshot(
-        &self,
-    ) -> Result<(Hash, Vec<(TransactionOutpoint, UtxoEntry)>), ConsensusError> {
+    /// Exports a consistent point-in-time `(digest384, opening, entries)` `QuHash384` snapshot
+    /// for IBD sync, with `entries` sorted deterministically by `(transaction_id, index)`.
+    pub fn export_quhash384_snapshot(&self) -> Result<QuHash384SnapshotExport, ConsensusError> {
         let _write_guard = self
             .block_write_lock
             .lock()
             .map_err(|_| DbError::LockPoisoned)?;
-        let commitment = {
-            let guard = self.lthash.read().map_err(|_| DbError::LockPoisoned)?;
-            Hash::from_bytes(guard.digest())
+        let (digest, opening) = {
+            let guard = self.quhash.read().map_err(|_| DbError::LockPoisoned)?;
+            (
+                guard.virtual_state.commitment(),
+                guard.virtual_state.open(),
+            )
         };
+        let folded = quhash384_commit32(&digest);
         if let Some(vs) = self.virtual_state.get()?
-            && vs.utxo_commitment != commitment
+            && vs.utxo_commitment != folded
         {
             return Err(
-                DbError::Backend("utxo snapshot commitment mismatch".to_string()).into(),
+                DbError::Backend("quhash384 snapshot commitment mismatch".to_string()).into(),
             );
         }
         let mut entries = self.utxo_set.entries()?;
@@ -328,26 +382,39 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
                 .cmp(&b.transaction_id)
                 .then_with(|| a.index.cmp(&b.index))
         });
-        Ok((commitment, entries))
+        Ok((digest, opening, entries))
     }
 
-    /// Deterministically verifies a UTXO snapshot against `expected_commitment` using
-    /// order-independent [`LtHash`] reconstruction (`encode_utxo_for_lthash`).
+    /// Deterministically verifies a `QuHash384` UTXO snapshot against `expected` and `opening`.
     ///
-    /// Rejects duplicate outpoints so snapshots must represent a strict set of live UTXOs.
-    pub fn verify_utxo_snapshot(
-        expected_commitment: Hash,
+    /// Enforces `opening.events.len() <= max_events` upfront (per `SEC-012` P3 #1) to bound
+    /// memory/CPU against oversized DoS openings, executes `QuHash384::verify`, rejects
+    /// duplicate outpoints or duplicate element digests, and confirms the authenticated live
+    /// set matches `entries` exactly.
+    pub fn verify_quhash384_snapshot(
+        expected: &Digest384,
+        opening: QuHash384Opening,
         entries: &[(TransactionOutpoint, UtxoEntry)],
+        max_events: usize,
     ) -> bool {
-        let mut seen = std::collections::HashSet::with_capacity(entries.len());
-        let mut lthash = LtHash::new();
+        if opening.events.len() > max_events {
+            return false;
+        }
+        let Ok((verified_live, _restored)) = QuHash384::verify(expected, opening) else {
+            return false;
+        };
+        let mut seen_outpoints = std::collections::HashSet::with_capacity(entries.len());
+        let mut entry_digests = std::collections::HashSet::with_capacity(entries.len());
         for (outpoint, entry) in entries {
-            if !seen.insert(outpoint) {
+            if !seen_outpoints.insert(outpoint) {
                 return false;
             }
-            lthash.add_bytes(&encode_utxo_for_lthash(outpoint, entry));
+            let digest = hash_element(&encode_utxo_for_quhash384(outpoint, entry));
+            if !entry_digests.insert(digest) {
+                return false;
+            }
         }
-        Hash::from_bytes(lthash.digest()) == expected_commitment
+        verified_live == entry_digests
     }
 
     /// Returns current unreferenced DAG tip hashes.
@@ -360,7 +427,7 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
         Ok(self.ghostdag.get(*hash)?)
     }
 
-    /// Returns the stored LtHash UTXO commitment for `hash`, if recorded.
+    /// Returns the stored QuHash384-folded UTXO commitment for `hash`, if recorded.
     pub fn utxo_commitment(&self, hash: &Hash) -> Result<Option<Hash>, ConsensusError> {
         Ok(self.utxo_commitments.get(*hash)?)
     }
@@ -568,7 +635,7 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
         self.pipeline_monitor.inc_bodies();
 
         let active_pruning_point = self.current_pruning_point();
-        let virtual_state = VirtualProcessor::new(&self.storage, &self.params, &self.lthash)
+        let virtual_state = VirtualProcessor::new(&self.storage, &self.params, &self.quhash)
             .process_block_with_pruning_point(
                 block,
                 &ghostdag_data,

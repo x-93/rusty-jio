@@ -26,7 +26,9 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use jio_consensus_core::utxo::utxo_diff::UtxoDiff;
 use jio_database::db::{KeyValueStore, WriteBatch};
 use jio_database::errors::DbError;
+use jio_database::registry::DatabaseStorePrefixes;
 use jio_hashes::Hash;
+use jio_quhash::{Digest384, QuHash384Opening};
 
 use crate::model::stores::utxo_diffs::DbUtxoDiffsStore;
 use crate::model::stores::utxo_multisets::DbUtxoMultisetsStore;
@@ -43,7 +45,48 @@ pub(crate) fn decode_borsh<T: BorshDeserialize>(bytes: &[u8]) -> Result<T, DbErr
     T::try_from_slice(bytes).map_err(|err| DbError::Backend(err.to_string()))
 }
 
-/// Arguments for atomically committing a virtual BlockDAG transition across all 4 virtual stores.
+/// Key under [`DatabaseStorePrefixes::VirtualState`] storing the persisted `QuHash384` opening.
+/// Disjoint from `DbVirtualStateStore`'s `b"virtual-state"` key (zero prefix collision).
+const QUHASH384_OPENING_KEY: &[u8] = b"quhash384-opening";
+
+/// Crash-consistent persisted `QuHash384` opening written atomically with [`VirtualState`].
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct PersistedQuHash384Opening {
+    /// 48-byte `QuHash384` commitment root of the active virtual state.
+    pub digest: Digest384,
+    /// Opening witnessing the active virtual state's queue.
+    pub opening: QuHash384Opening,
+    /// Optional checkpoint opening for `virtual_selected_parent` when `tail_diff` is non-empty.
+    /// When `None`, `virtual_selected_parent` equals the active virtual state directly.
+    pub vsp_checkpoint: Option<(Digest384, QuHash384Opening)>,
+}
+
+fn quhash384_opening_db_key() -> Vec<u8> {
+    let mut key = Vec::with_capacity(1 + QUHASH384_OPENING_KEY.len());
+    key.push(u8::from(DatabaseStorePrefixes::VirtualState));
+    key.extend_from_slice(QUHASH384_OPENING_KEY);
+    key
+}
+
+/// Loads the persisted [`PersistedQuHash384Opening`] written atomically with [`VirtualState`].
+pub fn load_persisted_quhash384_opening<S: KeyValueStore>(
+    store: &S,
+) -> Result<Option<PersistedQuHash384Opening>, DbError> {
+    let Some(raw) = store.get(&quhash384_opening_db_key())? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_borsh(&raw)?))
+}
+
+/// Persists `state` directly (used once when initializing a fresh genesis database).
+pub fn save_persisted_quhash384_opening<S: KeyValueStore>(
+    store: &S,
+    state: &PersistedQuHash384Opening,
+) -> Result<(), DbError> {
+    store.put(&quhash384_opening_db_key(), &encode_borsh(state)?)
+}
+
+/// Arguments for atomically committing a virtual BlockDAG transition across all virtual stores.
 #[derive(Debug)]
 pub struct VirtualTransition<'a> {
     /// Net UTXO diff applied to `utxo_set`.
@@ -58,6 +101,8 @@ pub struct VirtualTransition<'a> {
     pub utxo_commitment: Hash,
     /// Final persisted [`VirtualState`].
     pub next_virtual_state: &'a VirtualState,
+    /// Exact [`PersistedQuHash384Opening`] staged into the **same** single [`WriteBatch`].
+    pub quhash384_opening: Option<&'a PersistedQuHash384Opening>,
 }
 
 /// Atomically commits a virtual transition across `utxo_set`, `utxo_diffs`,
@@ -83,7 +128,8 @@ pub fn commit_virtual_transition<S: KeyValueStore>(
         .remove
         .len()
         .saturating_add(transition.net_virtual_diff.add.len())
-        .saturating_add(3);
+        .saturating_add(3)
+        .saturating_add(usize::from(transition.quhash384_opening.is_some()));
     let mut batch = WriteBatch::with_capacity(est_ops);
     utxo_set.stage_diff(&mut batch, transition.net_virtual_diff)?;
     let staged_tail_diff = match transition.tail_diff {
@@ -99,6 +145,9 @@ pub fn commit_virtual_transition<S: KeyValueStore>(
         transition.utxo_commitment,
     )?;
     virtual_state.stage_set(&mut batch, transition.next_virtual_state)?;
+    if let Some(opening) = transition.quhash384_opening {
+        batch.put(quhash384_opening_db_key(), encode_borsh(opening)?);
+    }
 
     let mut diffs_guard = utxo_diffs.cache_write_lock()?;
     let mut commitments_guard = utxo_commitments.cache_write_lock()?;
@@ -220,6 +269,7 @@ mod tests {
                 commitment_block: vsp1,
                 utxo_commitment: c1,
                 next_virtual_state: &vs1,
+                quhash384_opening: None,
             },
         )
         .unwrap();
@@ -259,6 +309,7 @@ mod tests {
                     commitment_block: vsp2,
                     utxo_commitment: c2,
                     next_virtual_state: &vs2,
+                    quhash384_opening: None,
                 },
             )
             .is_err()
@@ -285,6 +336,7 @@ mod tests {
                 commitment_block: vsp2,
                 utxo_commitment: c2,
                 next_virtual_state: &vs2,
+                quhash384_opening: None,
             },
         )
         .unwrap();

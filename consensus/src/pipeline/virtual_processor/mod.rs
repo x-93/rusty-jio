@@ -7,7 +7,7 @@ pub mod test_block_builder;
 pub mod tests;
 pub mod utxo_validation;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use jio_consensus_core::BlueWorkType;
@@ -20,15 +20,18 @@ use jio_consensus_core::utxo::utxo_diff::UtxoDiff;
 use jio_consensus_core::utxo::utxo_view::ComposedUtxoView;
 use jio_database::db::KeyValueStore;
 use jio_database::errors::DbError;
-use jio_hashes::Hash;
-use jio_quhash::LtHash;
+use jio_hashes::{Hash, blake3};
+use jio_quhash::quhash384::hash_element;
+use jio_quhash::{Digest384, QuHash384, QuHash384Error};
 
 use crate::consensus::storage::ConsensusStorage;
 use crate::errors::ConsensusError;
 use crate::model::stores::ghostdag::{DbGhostdagStore, GhostdagData};
 use crate::model::stores::utxo_set::DbUtxoSetStore;
 use crate::model::stores::virtual_state::VirtualState;
-use crate::model::stores::{VirtualTransition, commit_virtual_transition};
+use crate::model::stores::{
+    PersistedQuHash384Opening, VirtualTransition, commit_virtual_transition,
+};
 use crate::pipeline::virtual_processor::errors::VirtualProcessorError;
 use crate::pipeline::virtual_processor::utxo_validation::resolve_mergeset_utxos_with_block_scores;
 use crate::processes::coinbase::{calc_block_subsidy, validate_coinbase_transaction};
@@ -41,6 +44,72 @@ use crate::processes::window::collect_dag_daa_and_pmt_windows;
 /// Key in `utxo_diffs` storing the virtual mergeset tail diff applied above `virtual_selected_parent`.
 /// Real block hashes cannot equal `Hash::ZERO` (and genesis hash is non-zero).
 const VIRTUAL_TAIL_DIFF_KEY: Hash = Hash::ZERO;
+
+/// BLAKE3 `derive_key` domain separator folding a 48-byte `QuHash384` commitment into 32 bytes.
+const QUHASH384_COMMIT32_DOMAIN: &str = "rusty-jio.quhash384.commit32.v1";
+
+/// Maximum number of selected-parent-chain [`QuHash384`] checkpoints retained in memory.
+///
+/// Reorgs and sibling arrivals within this depth replay from the exact canonical fork-point
+/// queue state without scanning the live UTXO set.
+pub const MAX_QUHASH384_CHECKPOINTS: usize = 64;
+
+/// Live virtual [`QuHash384`] state paired with bounded selected-parent-chain checkpoints.
+#[derive(Debug, Clone)]
+pub struct VirtualQuHashState {
+    /// Active virtual commitment state (`state(virtual_selected_parent)` with tail diff applied).
+    pub virtual_state: QuHash384,
+    /// Bounded LRU-ordered checkpoints mapping `chain_block_hash -> QuHash384(chain_block)`.
+    checkpoints: VecDeque<(Hash, QuHash384)>,
+}
+
+impl Default for VirtualQuHashState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VirtualQuHashState {
+    /// Creates an empty [`VirtualQuHashState`] anchored at the empty `QuHash384` genesis state.
+    pub fn new() -> Self {
+        Self {
+            virtual_state: QuHash384::new(),
+            checkpoints: VecDeque::new(),
+        }
+    }
+
+    /// Initializes from a one-time startup-seeded [`QuHash384`] state.
+    pub fn from_seeded(virtual_state: QuHash384) -> Self {
+        Self {
+            virtual_state,
+            checkpoints: VecDeque::new(),
+        }
+    }
+
+    /// Returns a cloned checkpoint for `hash` (or empty genesis state for `Hash::ZERO`/`genesis`).
+    pub fn get_checkpoint(&self, hash: Hash, genesis: Hash) -> Option<QuHash384> {
+        if hash == Hash::ZERO || hash == genesis {
+            return Some(QuHash384::new());
+        }
+        self.checkpoints
+            .iter()
+            .find(|(h, _)| *h == hash)
+            .map(|(_, state)| state.clone())
+    }
+
+    /// Inserts or refreshes a checkpoint for `hash`, evicting the oldest entry at capacity.
+    pub fn insert_checkpoint(&mut self, hash: Hash, genesis: Hash, state: QuHash384) {
+        if hash == Hash::ZERO || hash == genesis {
+            return;
+        }
+        if let Some(pos) = self.checkpoints.iter().position(|(h, _)| *h == hash) {
+            self.checkpoints.remove(pos);
+        } else if self.checkpoints.len() >= MAX_QUHASH384_CHECKPOINTS {
+            self.checkpoints.pop_front();
+        }
+        self.checkpoints.push_back((hash, state));
+    }
+}
 
 /// Candidate block metadata used for deterministic virtual parent selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,7 +434,15 @@ fn mergeset_without_selected_parent(gd: &GhostdagData) -> Vec<Hash> {
     out
 }
 
-/// Encodes `(outpoint, entry)` into the canonical byte layout hashed by [`LtHash`].
+/// Folds a 48-byte [`Digest384`] `QuHash384` commitment into a 32-byte block/state [`Hash`]
+/// via domain-separated BLAKE3, keeping header and wire formats unchanged.
+pub fn quhash384_commit32(digest: &Digest384) -> Hash {
+    let mut hasher = blake3::Hasher::new_derive_key(QUHASH384_COMMIT32_DOMAIN);
+    hasher.update(digest);
+    Hash::from_bytes(*hasher.finalize().as_bytes())
+}
+
+/// Encodes `(outpoint, entry)` into the canonical byte layout hashed by [`QuHash384`].
 ///
 /// Field order:
 /// - `outpoint.transaction_id` (32 bytes)
@@ -376,7 +453,7 @@ fn mergeset_without_selected_parent(gd: &GhostdagData) -> Vec<Hash> {
 /// - `entry.script_public_key.version` (`u16` LE)
 /// - `script.len()` (`u32` LE)
 /// - `script` bytes
-pub fn encode_utxo_for_lthash(outpoint: &TransactionOutpoint, entry: &UtxoEntry) -> Vec<u8> {
+pub fn encode_utxo_for_quhash384(outpoint: &TransactionOutpoint, entry: &UtxoEntry) -> Vec<u8> {
     let script = entry.script_public_key.script();
     let script_len = u32::try_from(script.len()).unwrap_or(u32::MAX);
     let mut buf = Vec::with_capacity(32 + 4 + 8 + 8 + 1 + 2 + 4 + script.len());
@@ -391,56 +468,91 @@ pub fn encode_utxo_for_lthash(outpoint: &TransactionOutpoint, entry: &UtxoEntry)
     buf
 }
 
-/// Applies `diff` to `lthash` incrementally in `O(|diff|)` time and `O(1)` extra space.
-///
-/// Because [`LtHash`] is commutative, associative, and exactly invertible modulo `2^16`,
-/// the resulting state depends strictly on the live UTXO multiset and is independent
-/// of block arrival order or reorg history.
-pub fn apply_utxo_diff_to_lthash(lthash: &mut LtHash, diff: &UtxoDiff) {
-    for (outpoint, entry) in &diff.remove {
-        lthash.remove_bytes(&encode_utxo_for_lthash(outpoint, entry));
-    }
-    for (outpoint, entry) in &diff.add {
-        lthash.add_bytes(&encode_utxo_for_lthash(outpoint, entry));
-    }
+fn cmp_outpoint(a: &TransactionOutpoint, b: &TransactionOutpoint) -> std::cmp::Ordering {
+    a.transaction_id
+        .cmp(&b.transaction_id)
+        .then_with(|| a.index.cmp(&b.index))
 }
 
-/// Seeds an [`LtHash`] state once from a persisted [`DbUtxoSetStore`] at startup.
+/// Applies `diff` to `qh` in Paper §6.1 deterministic canonical order:
+/// 1. Net removals (skipping identical `(outpoint, entry)` no-op pairs), sorted ascending by
+///    `(outpoint.transaction_id, outpoint.index)`.
+/// 2. Net additions, sorted ascending by `(outpoint.transaction_id, outpoint.index)`.
+pub fn apply_utxo_diff_to_quhash384(
+    qh: &mut QuHash384,
+    diff: &UtxoDiff,
+) -> Result<(), QuHash384Error> {
+    let mut removals: Vec<(&TransactionOutpoint, &UtxoEntry)> = diff
+        .remove
+        .iter()
+        .filter(|(op, entry)| diff.add.get(*op) != Some(*entry))
+        .collect();
+    let mut additions: Vec<(&TransactionOutpoint, &UtxoEntry)> = diff
+        .add
+        .iter()
+        .filter(|(op, entry)| diff.remove.get(*op) != Some(*entry))
+        .collect();
+
+    removals.sort_unstable_by(|(a, _), (b, _)| cmp_outpoint(a, b));
+    additions.sort_unstable_by(|(a, _), (b, _)| cmp_outpoint(a, b));
+
+    for (outpoint, entry) in removals {
+        let digest = hash_element(&encode_utxo_for_quhash384(outpoint, entry));
+        qh.remove_digest(&digest)?;
+    }
+    for (outpoint, entry) in additions {
+        let digest = hash_element(&encode_utxo_for_quhash384(outpoint, entry));
+        qh.insert_digest(digest)?;
+    }
+    Ok(())
+}
+
+/// Seeds a [`QuHash384`] state from `entries` sorted ascending by `(transaction_id, index)`.
+pub fn seed_quhash384_from_entries(
+    mut entries: Vec<(TransactionOutpoint, UtxoEntry)>,
+) -> Result<QuHash384, QuHash384Error> {
+    entries.sort_unstable_by(|(a, _), (b, _)| cmp_outpoint(a, b));
+    let mut qh = QuHash384::new();
+    for (outpoint, entry) in &entries {
+        let digest = hash_element(&encode_utxo_for_quhash384(outpoint, entry));
+        qh.insert_digest(digest)?;
+    }
+    Ok(qh)
+}
+
+/// Seeds a [`QuHash384`] state once from a persisted [`DbUtxoSetStore`] at startup.
 ///
-/// Never call this per block — use [`apply_utxo_diff_to_lthash`] on `net_virtual_diff`.
-pub fn seed_lthash_from_utxo_set<S: KeyValueStore>(
+/// Inserts live UTXOs sorted ascending by `(outpoint.transaction_id, outpoint.index)`.
+pub fn seed_quhash384_from_utxo_set<S: KeyValueStore>(
     utxo_set: &DbUtxoSetStore<S>,
-) -> Result<LtHash, DbError> {
-    let mut lthash = LtHash::new();
-    for (outpoint, entry) in utxo_set.entries()? {
-        lthash.add_bytes(&encode_utxo_for_lthash(&outpoint, &entry));
-    }
-    Ok(lthash)
+) -> Result<QuHash384, DbError> {
+    let entries = utxo_set.entries()?;
+    seed_quhash384_from_entries(entries).map_err(|err| DbError::Backend(err.to_string()))
 }
 
-/// Resolves UTXO transitions, updates [`LtHash`] incrementally, and advances [`VirtualState`].
+/// Resolves UTXO transitions, updates [`QuHash384`] canonically, and advances [`VirtualState`].
 pub struct VirtualProcessor<'a, S: KeyValueStore> {
     storage: &'a ConsensusStorage<S>,
     params: &'a Params,
-    lthash: &'a RwLock<LtHash>,
+    quhash: &'a RwLock<VirtualQuHashState>,
 }
 
 impl<'a, S: KeyValueStore> VirtualProcessor<'a, S> {
     pub const fn new(
         storage: &'a ConsensusStorage<S>,
         params: &'a Params,
-        lthash: &'a RwLock<LtHash>,
+        quhash: &'a RwLock<VirtualQuHashState>,
     ) -> Self {
         Self {
             storage,
             params,
-            lthash,
+            quhash,
         }
     }
 
     /// Resolves `block`'s mergeset UTXO diff relative to its selected parent, validates coinbase,
     /// selects bounded deterministic virtual parents, applies any reorg rollback/apply to
-    /// `utxo_set` & `lthash`, and returns the authoritative updated [`VirtualState`].
+    /// `utxo_set` & `quhash`, and returns the authoritative updated [`VirtualState`].
     pub fn process_block(
         &self,
         block: &Block,
@@ -541,7 +653,7 @@ impl<'a, S: KeyValueStore> VirtualProcessor<'a, S> {
         }
 
         // Persist per-block diff & acceptance data (relative to `ghostdag_data.selected_parent`)
-        // without touching the live virtual `utxo_set` or `lthash`.
+        // without touching the live virtual `utxo_set` or `quhash`.
         self.storage
             .utxo_diffs
             .insert(hash, &resolution.utxo_diff)?;
@@ -571,7 +683,7 @@ impl<'a, S: KeyValueStore> VirtualProcessor<'a, S> {
         let new_virtual_mergeset = mergeset_without_selected_parent(&virtual_gd);
 
         // 4. Side-chain isolation: if neither `virtual_selected_parent` nor the canonical virtual
-        // mergeset changed, do NOT mutate `utxo_set` or `lthash`.
+        // mergeset changed, do NOT mutate `utxo_set` or `quhash`.
         if new_vsp == old_vsp && new_virtual_mergeset == old_virtual_mergeset {
             let next_vs = VirtualState {
                 parents: virtual_parents,
@@ -628,16 +740,33 @@ impl<'a, S: KeyValueStore> VirtualProcessor<'a, S> {
             .with_diff(&new_tail_diff)
             .map_err(VirtualProcessorError::from)?;
 
-        // Compute updated order-independent post-quantum LtHash strictly from `net_virtual_diff`
-        // in O(|net_virtual_diff|) time and O(1) space (2,048 B stack clone) before mutating any
-        // store or live lock. Never scan or sort the full `utxo_set` during block processing.
-        let mut next_lthash = self
-            .lthash
-            .read()
-            .map_err(|_| DbError::LockPoisoned)?
-            .clone();
-        apply_utxo_diff_to_lthash(&mut next_lthash, &net_virtual_diff);
-        let new_commitment = Hash::from_bytes(next_lthash.digest());
+        // Compute canonical paper-spec QuHash384 commitment from the selected-parent chain
+        // checkpoint (`genesis -> ... -> new_vsp`) plus `new_tail_diff` in Paper §6.1 order
+        // (net removals sorted by outpoint, then net additions sorted by outpoint).
+        // This guarantees identical `QuHash384` queues across arrival orders (`[A, B]` vs `[B, A]`)
+        // and reorgs within `MAX_QUHASH384_CHECKPOINTS`.
+        let (new_vsp_qh, new_checkpoints) =
+            self.compute_chain_quhash384(old_vsp, new_vsp, &chain_delta_diff)?;
+        let tail_diff_opt = if new_tail_diff.add.is_empty() && new_tail_diff.remove.is_empty() {
+            None
+        } else {
+            Some(&new_tail_diff)
+        };
+        let vsp_checkpoint = if tail_diff_opt.is_some() {
+            Some((new_vsp_qh.commitment(), new_vsp_qh.open()))
+        } else {
+            None
+        };
+        let mut next_virtual_qh = new_vsp_qh;
+        apply_utxo_diff_to_quhash384(&mut next_virtual_qh, &new_tail_diff)
+            .map_err(|err| VirtualProcessorError::Database(DbError::Backend(err.to_string())))?;
+        let next_digest = next_virtual_qh.commitment();
+        let new_commitment = quhash384_commit32(&next_digest);
+        let persisted_opening = PersistedQuHash384Opening {
+            digest: next_digest,
+            opening: next_virtual_qh.open(),
+            vsp_checkpoint,
+        };
 
         let next_vs = VirtualState {
             parents: virtual_parents,
@@ -646,11 +775,6 @@ impl<'a, S: KeyValueStore> VirtualProcessor<'a, S> {
             past_median_time: virtual_pmt,
             ghostdag_data: virtual_gd,
             utxo_commitment: new_commitment,
-        };
-        let tail_diff_opt = if new_tail_diff.add.is_empty() && new_tail_diff.remove.is_empty() {
-            None
-        } else {
-            Some(&new_tail_diff)
         };
         commit_virtual_transition(
             self.storage.store.as_ref(),
@@ -665,16 +789,94 @@ impl<'a, S: KeyValueStore> VirtualProcessor<'a, S> {
                 commitment_block: new_vsp,
                 utxo_commitment: new_commitment,
                 next_virtual_state: &next_vs,
+                quhash384_opening: Some(&persisted_opening),
             },
         )?;
 
-        // Swap live `lthash` strictly after the single atomic WriteBatch succeeds.
+        // Swap live `quhash` and record newly computed chain checkpoints strictly after the
+        // single atomic WriteBatch succeeds.
         {
-            let mut lh = self.lthash.write().map_err(|_| DbError::LockPoisoned)?;
-            *lh = next_lthash;
+            let mut qh = self.quhash.write().map_err(|_| DbError::LockPoisoned)?;
+            qh.virtual_state = next_virtual_qh;
+            for (h, state) in new_checkpoints {
+                qh.insert_checkpoint(h, self.params.genesis.hash, state);
+            }
         }
 
         Ok(next_vs)
+    }
+
+    /// Computes canonical `QuHash384(new_vsp)` by replaying selected-parent chain diffs from
+    /// the deepest cached checkpoint (up to `MAX_QUHASH384_CHECKPOINTS`), falling back to a
+    /// canonical sorted rebuild of `utxo_set ⊕ chain_delta_diff` only when no checkpoint is
+    /// available (e.g., after a restart or a reorg deeper than `MAX_QUHASH384_CHECKPOINTS`).
+    fn compute_chain_quhash384(
+        &self,
+        old_vsp: Hash,
+        new_vsp: Hash,
+        chain_delta_diff: &UtxoDiff,
+    ) -> Result<(QuHash384, Vec<(Hash, QuHash384)>), VirtualProcessorError> {
+        let genesis = self.params.genesis.hash;
+        if new_vsp == Hash::ZERO || new_vsp == genesis {
+            return Ok((QuHash384::new(), Vec::new()));
+        }
+
+        let (_removed, added) =
+            compute_selected_chain_diff(&self.storage.ghostdag, old_vsp, new_vsp)?;
+        let chain_steps: Vec<Hash> = added
+            .into_iter()
+            .filter(|&h| h != Hash::ZERO && h != genesis)
+            .collect();
+
+        let (start_state, start_idx) = {
+            let guard = self.quhash.read().map_err(|_| DbError::LockPoisoned)?;
+            let mut found: Option<(QuHash384, usize)> = None;
+            for (idx, &step) in chain_steps.iter().enumerate().rev() {
+                if let Some(cp) = guard.get_checkpoint(step, genesis) {
+                    found = Some((cp, idx + 1));
+                    break;
+                }
+            }
+            if let Some(hit) = found {
+                (Some(hit.0), hit.1)
+            } else {
+                let fork = match chain_steps.first() {
+                    Some(&first) => next_selected_parent(&self.storage.ghostdag, first)?,
+                    None => new_vsp,
+                };
+                (guard.get_checkpoint(fork, genesis), 0)
+            }
+        };
+
+        let Some(mut state) = start_state else {
+            // Fallback (post-restart or reorg deeper than MAX_QUHASH384_CHECKPOINTS): rebuild
+            // canonical sorted `QuHash384` for `new_vsp` and cache it for subsequent blocks.
+            let mut live_map: HashMap<TransactionOutpoint, UtxoEntry> =
+                self.storage.utxo_set.entries()?.into_iter().collect();
+            for op in chain_delta_diff.remove.keys() {
+                live_map.remove(op);
+            }
+            for (op, entry) in &chain_delta_diff.add {
+                live_map.insert(*op, entry.clone());
+            }
+            let rebuilt = seed_quhash384_from_entries(live_map.into_iter().collect())
+                .map_err(|err| VirtualProcessorError::Database(DbError::Backend(err.to_string())))?;
+            return Ok((rebuilt.clone(), vec![(new_vsp, rebuilt)]));
+        };
+
+        let mut new_checkpoints = Vec::with_capacity(chain_steps.len().saturating_sub(start_idx));
+        for &h in chain_steps.get(start_idx..).unwrap_or(&[]) {
+            let diff = self
+                .storage
+                .utxo_diffs
+                .get(h)?
+                .ok_or(VirtualProcessorError::MissingBlockData(h))?;
+            apply_utxo_diff_to_quhash384(&mut state, &diff)
+                .map_err(|err| VirtualProcessorError::Database(DbError::Backend(err.to_string())))?;
+            new_checkpoints.push((h, state.clone()));
+        }
+
+        Ok((state, new_checkpoints))
     }
 
     /// Computes past-median-time deterministically from `tip`'s selected-parent chain.

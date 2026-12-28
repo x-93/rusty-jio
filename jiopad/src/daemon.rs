@@ -512,6 +512,7 @@ impl<S: KeyValueStore + 'static> Service for BlockEventLoggerService<S> {
 struct CpuMinerService<S: KeyValueStore + 'static> {
     node: Arc<JiopadNode<S>>,
     prefix: Prefix,
+    mining_address: Option<String>,
     shutdown: ShutdownSignal,
     handles: Vec<JoinHandle<()>>,
 }
@@ -524,7 +525,10 @@ impl<S: KeyValueStore + 'static> Service for CpuMinerService<S> {
     fn start(&mut self) -> Result<(), CoreError> {
         let miner_node = Arc::clone(&self.node);
         let shutdown = self.shutdown.clone();
-        let miner_addr = Address::from_pq_pubkey(self.prefix, 0x02, b"jiopad-miner").encode();
+        let miner_addr = self
+            .mining_address
+            .clone()
+            .unwrap_or_else(|| Address::from_pq_pubkey(self.prefix, 0x02, b"jiopad-miner").encode());
         log_info(&format!("CPU miner enabled (pay_address={miner_addr})"));
         let handle = thread::Builder::new()
             .name(self.name().to_string())
@@ -640,6 +644,7 @@ fn build_core_for_node<S: KeyValueStore + 'static>(
         core.bind_service(Box::new(CpuMinerService {
             node,
             prefix,
+            mining_address: args.mining_address.clone(),
             shutdown,
             handles: Vec::new(),
         }));

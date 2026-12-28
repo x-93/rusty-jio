@@ -246,7 +246,6 @@ fn rejects_duplicate_parents_and_tampered_merkle_root() {
 fn concurrent_submit_block_validates_pow_outside_lock_and_converges() {
     use jio_consensus_core::api::ConsensusApi;
     use jio_consensus_core::tx::{ScriptPublicKey, TransactionOutput};
-    use jio_quhash::LtHash;
     use std::sync::Barrier;
     use std::thread;
 
@@ -335,15 +334,20 @@ fn concurrent_submit_block_validates_pow_outside_lock_and_converges() {
     let expected_sink = expected_hashes.iter().copied().max().expect("non-empty");
     assert_eq!(engine.get_sink().expect("sink"), expected_sink);
 
-    // Verify LtHash matches full live UTXO set exactly after concurrent merges.
-    let mut expected_lh = LtHash::new();
-    for (op, entry) in engine.utxo_set().entries().expect("entries") {
-        expected_lh.add_bytes(
-            &crate::pipeline::virtual_processor::encode_utxo_for_lthash(&op, &entry),
-        );
-    }
+    // Verify QuHash384 snapshot opening & folded 32-byte commitment match live state.
+    let (digest, opening, entries) = engine.export_quhash384_snapshot().expect("snapshot");
+    let max_events = entries.len().saturating_mul(2);
+    assert!(ConsensusEngine::<jio_database::MemoryStore>::verify_quhash384_snapshot(
+        &digest,
+        opening,
+        &entries,
+        max_events
+    ));
     let vs = engine.get_virtual_state().expect("vs").expect("present");
-    assert_eq!(vs.utxo_commitment, Hash::from_bytes(expected_lh.digest()));
+    assert_eq!(
+        vs.utxo_commitment,
+        crate::pipeline::virtual_processor::quhash384_commit32(&digest)
+    );
 }
 
 #[test]
@@ -550,7 +554,9 @@ fn prune_finalized_block_bodies_respects_bounds_and_preserves_state() {
     let (engine, genesis, chain) = build_linear_chain_engine(7);
     let pp = chain[3].header.hash; // b4
     let sink_before = engine.get_sink().expect("sink");
-    let (commitment_before, entries_before) = engine.export_utxo_snapshot().expect("snapshot");
+    let (digest_before, opening_before, entries_before) =
+        engine.export_quhash384_snapshot().expect("snapshot");
+    let max_events_before = opening_before.events.len();
     assert_eq!(engine.pruning_point(), pp);
 
     // Zero batch size is a no-op.
@@ -583,7 +589,7 @@ fn prune_finalized_block_bodies_respects_bounds_and_preserves_state() {
     }
     assert!(engine.storage().block_txs.has(genesis).expect("genesis body retained"));
 
-    // Headers, GHOSTDAG, reachability, sink, pruning_point, and LtHash UTXO set stay intact.
+    // Headers, GHOSTDAG, reachability, sink, pruning_point, and QuHash384 UTXO set stay intact.
     for blk in &chain {
         assert!(engine.get_header(blk.header.hash).expect("hdr").is_some());
         assert!(engine.ghostdag_data(&blk.header.hash).expect("gd").is_some());
@@ -597,17 +603,21 @@ fn prune_finalized_block_bodies_respects_bounds_and_preserves_state() {
     assert_eq!(engine.pruning_point(), pp);
     assert_eq!(engine.get_sink().expect("sink after"), sink_before);
 
-    let (commitment_after, entries_after) = engine.export_utxo_snapshot().expect("snapshot after");
-    assert_eq!(commitment_after, commitment_before);
+    let (digest_after, opening_after, entries_after) =
+        engine.export_quhash384_snapshot().expect("snapshot after");
+    assert_eq!(digest_after, digest_before);
+    assert_eq!(opening_after, opening_before);
     assert_eq!(entries_after, entries_before);
-    assert!(ConsensusEngine::<MemoryStore>::verify_utxo_snapshot(
-        commitment_after,
-        &entries_after
+    assert!(ConsensusEngine::<MemoryStore>::verify_quhash384_snapshot(
+        &digest_after,
+        opening_after,
+        &entries_after,
+        max_events_before
     ));
 }
 
 #[test]
-fn utxo_snapshot_export_and_verify_detects_tampering() {
+fn quhash384_snapshot_export_and_verify_detects_tampering_and_max_events() {
     use jio_consensus_core::tx::{ScriptPublicKey, TransactionOutpoint, UtxoEntry};
     use jio_database::MemoryStore;
 
@@ -616,36 +626,56 @@ fn utxo_snapshot_export_and_verify_detects_tampering() {
         .get_virtual_state()
         .expect("vs")
         .expect("vs present");
-    let (commitment, entries) = engine.export_utxo_snapshot().expect("export");
-    assert_eq!(commitment, vs.utxo_commitment);
+    let (digest, opening, entries) = engine.export_quhash384_snapshot().expect("export");
+    assert_eq!(
+        crate::pipeline::virtual_processor::quhash384_commit32(&digest),
+        vs.utxo_commitment
+    );
     assert_eq!(entries.len(), 4);
+    let max_events = opening.events.len();
 
-    // Honest snapshot verifies regardless of entry order.
-    assert!(ConsensusEngine::<MemoryStore>::verify_utxo_snapshot(
-        commitment,
-        &entries
+    // Honest snapshot verifies regardless of entry slice order.
+    assert!(ConsensusEngine::<MemoryStore>::verify_quhash384_snapshot(
+        &digest,
+        opening.clone(),
+        &entries,
+        max_events
     ));
     let mut reversed = entries.clone();
     reversed.reverse();
-    assert!(ConsensusEngine::<MemoryStore>::verify_utxo_snapshot(
-        commitment,
-        &reversed
+    assert!(ConsensusEngine::<MemoryStore>::verify_quhash384_snapshot(
+        &digest,
+        opening.clone(),
+        &reversed,
+        max_events
+    ));
+
+    // SEC-012 P3 #1: opening exceeding caller max_events MUST be rejected upfront.
+    assert!(!ConsensusEngine::<MemoryStore>::verify_quhash384_snapshot(
+        &digest,
+        opening.clone(),
+        &entries,
+        max_events.saturating_sub(1)
     ));
 
     // Tampered amount must fail.
     let mut tampered_amount = entries.clone();
     tampered_amount[0].1.amount = tampered_amount[0].1.amount.saturating_add(1);
-    assert!(!ConsensusEngine::<MemoryStore>::verify_utxo_snapshot(
-        commitment,
-        &tampered_amount
+    assert!(!ConsensusEngine::<MemoryStore>::verify_quhash384_snapshot(
+        &digest,
+        opening.clone(),
+        &tampered_amount,
+        max_events
     ));
 
     // Missing entry must fail.
     let mut missing = entries.clone();
     missing.pop();
-    assert!(!ConsensusEngine::<MemoryStore>::verify_utxo_snapshot(
-        commitment,
-        &missing
+    assert!(!ConsensusEngine::<MemoryStore>::verify_quhash384_snapshot(
+        &digest,
+        opening.clone(),
+        &missing,
+        max_events
     ));
 
     // Extra forged entry must fail.
@@ -654,22 +684,253 @@ fn utxo_snapshot_export_and_verify_detects_tampering() {
         TransactionOutpoint::new(Hash::from_u64_word(999), 0),
         UtxoEntry::new(42, ScriptPublicKey::new(0, vec![0xbb; 34]), 1, false),
     ));
-    assert!(!ConsensusEngine::<MemoryStore>::verify_utxo_snapshot(
-        commitment,
-        &extra
+    assert!(!ConsensusEngine::<MemoryStore>::verify_quhash384_snapshot(
+        &digest,
+        opening.clone(),
+        &extra,
+        max_events
     ));
 
     // Duplicate entry must fail strict set verification.
     let mut duplicated = entries.clone();
     duplicated.push(entries[0].clone());
-    assert!(!ConsensusEngine::<MemoryStore>::verify_utxo_snapshot(
-        commitment,
-        &duplicated
+    assert!(!ConsensusEngine::<MemoryStore>::verify_quhash384_snapshot(
+        &digest,
+        opening.clone(),
+        &duplicated,
+        max_events
     ));
 
-    // Mismatched commitment hash must fail.
-    assert!(!ConsensusEngine::<MemoryStore>::verify_utxo_snapshot(
-        Hash::from_u64_word(0xdead_beef),
-        &entries
+    // Mismatched commitment digest must fail.
+    let mut bad_digest = digest;
+    bad_digest[0] ^= 0xff;
+    assert!(!ConsensusEngine::<MemoryStore>::verify_quhash384_snapshot(
+        &bad_digest,
+        opening,
+        &entries,
+        max_events
     ));
+}
+
+#[test]
+fn disk_restart_preserves_exact_quhash384_state_and_next_block_parity() {
+    use jio_consensus_core::constants::SOMPI_PER_JIO;
+    use jio_consensus_core::hashing::sighash::{SigHashReusedValues, calc_signature_hash};
+    use jio_consensus_core::hashing::sighash_type::SigHashType;
+    use jio_consensus_core::tx::{
+        PopulatedTransaction, ScriptPublicKey, TransactionInput, TransactionOutpoint,
+        TransactionOutput, UtxoEntry,
+    };
+    use jio_database::{DiskStore, MemoryStore};
+    use k256::schnorr::signature::Signer as _;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "rusty-jio-cons021-restart-{}-{unique}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut params = jio_consensus_core::config::params::MAINNET_PARAMS;
+    params.genesis.bits = TEST_BITS;
+    params.genesis.hash = Header::from(&params.genesis).hash;
+    params.coinbase_maturity = 1;
+
+    let sk = k256::schnorr::SigningKey::from_slice(&[0x42_u8; 32]).expect("secp key");
+    let vk = sk.verifying_key();
+    let mut spk_bytes = Vec::with_capacity(34);
+    spk_bytes.push(0x20);
+    spk_bytes.extend_from_slice(&vk.to_bytes());
+    spk_bytes.push(0xac);
+    let spk = ScriptPublicKey::new(0, spk_bytes);
+
+    let make_cb = |bs: u64, subsidy: u64, tag: u8| {
+        let mut payload = Vec::with_capacity(20);
+        payload.extend_from_slice(&bs.to_le_bytes());
+        payload.extend_from_slice(&subsidy.to_le_bytes());
+        payload.extend_from_slice(&0_u16.to_le_bytes());
+        payload.push(0);
+        payload.push(tag);
+        Transaction::new(
+            TX_VERSION,
+            Vec::new(),
+            vec![TransactionOutput::new(subsidy, spk.clone())],
+            0,
+            SubnetworkId::COINBASE,
+            0,
+            payload,
+        )
+    };
+    let sign_tx = |op: TransactionOutpoint, prev: UtxoEntry, out_amt: u64, lock_time: u64| {
+        let mut tx = Transaction::new(
+            TX_VERSION,
+            vec![TransactionInput::new(op, Vec::new(), 0, 1)],
+            vec![TransactionOutput::new(out_amt, spk.clone())],
+            lock_time,
+            SubnetworkId::NATIVE,
+            0,
+            Vec::new(),
+        );
+        let pop = PopulatedTransaction::try_new(&tx, vec![prev]).expect("populate");
+        let mut reused = SigHashReusedValues::new();
+        let sh = calc_signature_hash(&pop, 0, SigHashType::All, &mut reused).expect("sighash");
+        let sig = sk.sign(sh.as_ref());
+        let mut ss = Vec::with_capacity(65);
+        ss.push(SigHashType::All.to_u8());
+        ss.extend_from_slice(&sig.to_bytes());
+        tx.inputs[0].signature_script = ss;
+        tx
+    };
+    let build_blk =
+        |pad: Arc<EpochScratchpad>, parent_hdr: &Header, ts: u64, txs: Vec<Transaction>| {
+            let hashes: Vec<Hash> = txs.iter().map(hashing::tx::hash).collect();
+            let mut hdr = test_header(vec![parent_hdr.hash], TEST_BITS, 0);
+            hdr.timestamp = ts;
+            hdr.daa_score = parent_hdr.daa_score + 1;
+            hdr.blue_score = parent_hdr.blue_score + 1;
+            hdr.blue_work =
+                parent_hdr.blue_work + crate::processes::difficulty::calc_work(parent_hdr.bits);
+            hdr.hash_merkle_root = calc_merkle_root(&hashes);
+            let hdr = mine_header(pad, hdr);
+            Block::new(hdr, txs)
+        };
+
+    let disk_store = DiskStore::open(&dir).expect("open disk store");
+    let disk_engine = ConsensusEngine::new(params.clone(), disk_store).expect("disk engine");
+    let twin_engine = ConsensusEngine::new(params.clone(), MemoryStore::new()).expect("twin");
+    let pad = disk_engine
+        .epoch_scratchpad(disk_engine.epoch_seed())
+        .expect("pad");
+
+    let genesis_hdr = Header {
+        hash: params.genesis.hash,
+        bits: params.genesis.bits,
+        blue_score: 0,
+        blue_work: jio_consensus_core::BlueWorkType::ZERO,
+        ..Header::from(&params.genesis)
+    };
+    let base_ts = params.genesis.timestamp + 1_000;
+    let subsidy = disk_engine.calc_block_subsidy(genesis_hdr.daa_score + 1);
+
+    // Build 7 filler coinbases + spend the tail coinbase repeatedly to force QuHash384 deletions
+    // and k=6 queue rotations (so queue state strictly differs from sorted-only insertion!).
+    let mut prev_hdr = genesis_hdr;
+    let mut spend_target: Option<(TransactionOutpoint, UtxoEntry)> = None;
+    let mut created_ops: Vec<(TransactionOutpoint, UtxoEntry)> = Vec::new();
+    for i in 1_u8..=8 {
+        let cb = make_cb(u64::from(i), subsidy, i);
+        let cb_op = TransactionOutpoint::new(cb.id(), 0);
+        let cb_entry = UtxoEntry::new(subsidy, spk.clone(), prev_hdr.daa_score + 1, true);
+        let mut txs = vec![cb];
+        if i == 8
+            && let Some((op, entry)) = spend_target.take()
+        {
+            let amt = entry.amount - SOMPI_PER_JIO;
+            txs.push(sign_tx(op, entry, amt, 0));
+            txs[0].outputs[0].value = subsidy + SOMPI_PER_JIO;
+        }
+        let blk = build_blk(Arc::clone(&pad), &prev_hdr, base_ts + u64::from(i) * 1_000, txs);
+        disk_engine.submit_block(&blk).expect("disk submit");
+        twin_engine.submit_block(&blk).expect("twin submit");
+        created_ops.push((cb_op, cb_entry.clone()));
+        if i == 7 {
+            spend_target = Some((cb_op, cb_entry));
+        }
+        prev_hdr = blk.header;
+    }
+
+    // Spend one more older UTXO to trigger further rotations and obsolete (+/-) events in queue.
+    let (old_op, old_entry) = created_ops[0].clone();
+    let spend2 = sign_tx(old_op, old_entry, subsidy - SOMPI_PER_JIO, 1);
+    let blk9 = build_blk(
+        Arc::clone(&pad),
+        &prev_hdr,
+        base_ts + 9_000,
+        vec![make_cb(9, subsidy + SOMPI_PER_JIO, 9), spend2],
+    );
+    disk_engine.submit_block(&blk9).expect("disk blk9");
+    twin_engine.submit_block(&blk9).expect("twin blk9");
+    prev_hdr = blk9.header;
+
+    let (pre_digest, pre_opening, pre_entries) =
+        disk_engine.export_quhash384_snapshot().expect("pre snapshot");
+    let pre_commitment = disk_engine
+        .get_virtual_state()
+        .expect("pre vs")
+        .expect("some")
+        .utxo_commitment;
+
+    // Sanity check: queue history genuinely differs from sorted-only insertion.
+    let sorted_qh = crate::pipeline::virtual_processor::seed_quhash384_from_entries(pre_entries)
+        .expect("seed sorted");
+    assert_ne!(
+        pre_digest,
+        sorted_qh.commitment(),
+        "test queue must contain real deletion/rotation history"
+    );
+
+    // Drop and reopen ConsensusEngine over the same DiskStore directory.
+    drop(disk_engine);
+    let reopened_store = DiskStore::open(&dir).expect("reopen disk store");
+    let reopened =
+        ConsensusEngine::new(params.clone(), reopened_store).expect("reopened engine");
+
+    let (post_digest, post_opening, _post_entries) = reopened
+        .export_quhash384_snapshot()
+        .expect("post snapshot");
+    let post_commitment = reopened
+        .get_virtual_state()
+        .expect("post vs")
+        .expect("some")
+        .utxo_commitment;
+    assert_eq!(post_digest, pre_digest);
+    assert_eq!(post_opening, pre_opening);
+    assert_eq!(post_commitment, pre_commitment);
+
+    // Mine identical next block (also spending an older UTXO) on both restarted & twin nodes.
+    let (next_op, next_entry) = created_ops[1].clone();
+    let spend3 = sign_tx(next_op, next_entry, subsidy - SOMPI_PER_JIO, 2);
+    let blk10 = build_blk(
+        pad,
+        &prev_hdr,
+        base_ts + 10_000,
+        vec![make_cb(10, subsidy + SOMPI_PER_JIO, 10), spend3],
+    );
+    reopened.submit_block(&blk10).expect("reopened blk10");
+    twin_engine.submit_block(&blk10).expect("twin blk10");
+
+    let (restarted_d10, restarted_o10, _) =
+        reopened.export_quhash384_snapshot().expect("restarted snap 10");
+    let (twin_d10, twin_o10, _) =
+        twin_engine.export_quhash384_snapshot().expect("twin snap 10");
+    assert_eq!(restarted_d10, twin_d10);
+    assert_eq!(restarted_o10, twin_o10);
+    assert_eq!(
+        reopened.get_virtual_state().expect("vs").expect("some").utxo_commitment,
+        twin_engine.get_virtual_state().expect("vs").expect("some").utxo_commitment
+    );
+
+    // Corrupting the persisted opening on disk must be strictly rejected on restart.
+    drop(reopened);
+    let corrupt_store = DiskStore::open(&dir).expect("open corrupt store");
+    let mut persisted =
+        crate::model::stores::load_persisted_quhash384_opening(&corrupt_store)
+            .expect("load persisted")
+            .expect("present");
+    persisted.opening.head_hash[0] ^= 0x55;
+    crate::model::stores::save_persisted_quhash384_opening(&corrupt_store, &persisted)
+        .expect("write corrupted opening");
+    drop(corrupt_store);
+
+    let bad_reopen = DiskStore::open(&dir).expect("reopen bad store");
+    assert!(
+        ConsensusEngine::new(params, bad_reopen).is_err(),
+        "corrupted persisted QuHash384Opening must fail startup verification"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

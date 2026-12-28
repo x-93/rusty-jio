@@ -16,9 +16,13 @@ pub struct Args {
     pub health_listen: Option<SocketAddr>,
     pub connect_peers: Vec<SocketAddr>,
     pub mine: bool,
+    pub mining_address: Option<String>,
     pub show_help: bool,
     pub show_version: bool,
 }
+
+/// Maximum accepted length in bytes for `--mining-address` / `--miningaddr`.
+pub const MAX_MINING_ADDRESS_LEN: usize = 128;
 
 /// Returns the default wRPC (JSON) port for `rusty-jio` (unique `28xxx` range, +10000 offset from Kaspa).
 pub const fn default_wrpc_json_port(network_type: NetworkType) -> u16 {
@@ -44,6 +48,7 @@ impl Default for Args {
             health_listen: None,
             connect_peers: Vec::new(),
             mine: false,
+            mining_address: None,
             show_help: false,
             show_version: false,
         }
@@ -80,6 +85,19 @@ impl Args {
                 "--no-utxoindex" => args.utxoindex = false,
                 "--in-memory" => args.in_memory = true,
                 "--mine" => args.mine = true,
+                "--mining-address" | "--miningaddr" => {
+                    let val = it.next().ok_or("missing value for --mining-address")?;
+                    let trimmed = val.as_ref().trim();
+                    if trimmed.is_empty() {
+                        return Err("--mining-address must not be empty".to_string());
+                    }
+                    if trimmed.len() > MAX_MINING_ADDRESS_LEN {
+                        return Err(format!(
+                            "--mining-address exceeds maximum length of {MAX_MINING_ADDRESS_LEN} bytes"
+                        ));
+                    }
+                    args.mining_address = Some(trimmed.to_string());
+                }
                 "--devnet" => select_network("--devnet", NetworkId::DEVNET)?,
                 "--testnet" => select_network("--testnet", NetworkId::TESTNET)?,
                 "--testnet-11" => select_network(
@@ -278,6 +296,35 @@ mod tests {
             overridden.health_listen,
             Some(SocketAddr::from(([0, 0, 0, 0], 27113)))
         );
+    }
+
+    #[test]
+    fn mining_address_flags_validate_and_reject_invalid_values() {
+        assert_eq!(Args::parse_from(["jiopad"]).unwrap().mining_address, None);
+
+        let long_flag = Args::parse_from(["jiopad", "--mining-address", "jiotest:qpexample"]).unwrap();
+        assert_eq!(long_flag.mining_address.as_deref(), Some("jiotest:qpexample"));
+
+        let alias_flag = Args::parse_from(["jiopad", "--miningaddr", "jiotest:qpalias"]).unwrap();
+        assert_eq!(alias_flag.mining_address.as_deref(), Some("jiotest:qpalias"));
+
+        let max_len = "a".repeat(MAX_MINING_ADDRESS_LEN);
+        let at_limit = Args::parse_from(["jiopad", "--mining-address", &max_len]).unwrap();
+        assert_eq!(at_limit.mining_address.as_deref(), Some(max_len.as_str()));
+
+        let too_long = "a".repeat(MAX_MINING_ADDRESS_LEN + 1);
+        for argv in [
+            vec!["jiopad", "--mining-address"],
+            vec!["jiopad", "--miningaddr"],
+            vec!["jiopad", "--mining-address", ""],
+            vec!["jiopad", "--mining-address", "   "],
+            vec!["jiopad", "--mining-address", too_long.as_str()],
+        ] {
+            assert!(
+                Args::parse_from(argv.iter().copied()).is_err(),
+                "expected error for {argv:?}"
+            );
+        }
     }
 }
 
