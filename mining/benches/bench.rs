@@ -6,7 +6,9 @@ use jio_consensus_core::coinbase::MinerData;
 use jio_consensus_core::constants::TX_VERSION;
 use jio_consensus_core::subnets::SubnetworkId;
 use jio_consensus_core::tx::script_public_key::ScriptPublicKey;
-use jio_consensus_core::tx::{Transaction, TransactionInput, TransactionOutpoint, TransactionOutput};
+use jio_consensus_core::tx::{
+    Transaction, TransactionInput, TransactionOutpoint, TransactionOutput,
+};
 use jio_hashes::Hash;
 use jio_mining::block_template::{BlockTemplateRequest, build_block_template};
 use jio_mining::mempool::Mempool;
@@ -40,7 +42,8 @@ fn bench_mining(c: &mut Criterion) {
         b.iter(|| {
             let mut mp = Mempool::new(500_000, 1);
             for (i, tx) in txs.iter().enumerate() {
-                mp.insert(tx.clone(), 400, 1_000 + (i as u64)).expect("insert");
+                mp.insert(tx.clone(), 400, 1_000 + (i as u64))
+                    .expect("insert");
             }
             black_box(mp.len())
         })

@@ -36,7 +36,8 @@ impl PipelineMonitor {
     }
 
     pub fn inc_virtual(&self) {
-        self.virtual_blocks_processed.fetch_add(1, Ordering::Relaxed);
+        self.virtual_blocks_processed
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn inc_pruning(&self) {

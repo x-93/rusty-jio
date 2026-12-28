@@ -231,7 +231,8 @@ fn rejects_duplicate_parents_and_tampered_merkle_root() {
     let mut bad_merkle_base = test_header(vec![genesis], TEST_BITS, 0);
     bad_merkle_base.daa_score = engine.params().genesis.daa_score + 1;
     bad_merkle_base.blue_score = 1;
-    bad_merkle_base.blue_work = crate::processes::difficulty::calc_work(engine.params().genesis.bits);
+    bad_merkle_base.blue_work =
+        crate::processes::difficulty::calc_work(engine.params().genesis.bits);
     let bad_merkle_header = mine_header(scratchpad, bad_merkle_base);
     let bad_merkle_block = Block::new(bad_merkle_header, vec![tx]);
     assert_eq!(
@@ -337,12 +338,11 @@ fn concurrent_submit_block_validates_pow_outside_lock_and_converges() {
     // Verify QuHash384 snapshot opening & folded 32-byte commitment match live state.
     let (digest, opening, entries) = engine.export_quhash384_snapshot().expect("snapshot");
     let max_events = entries.len().saturating_mul(2);
-    assert!(ConsensusEngine::<jio_database::MemoryStore>::verify_quhash384_snapshot(
-        &digest,
-        opening,
-        &entries,
-        max_events
-    ));
+    assert!(
+        ConsensusEngine::<jio_database::MemoryStore>::verify_quhash384_snapshot(
+            &digest, opening, &entries, max_events
+        )
+    );
     let vs = engine.get_virtual_state().expect("vs").expect("present");
     assert_eq!(
         vs.utxo_commitment,
@@ -394,7 +394,13 @@ fn pruning_point_advances_monotonically_and_persists_history() {
     assert_eq!(engine.pruning_point(), genesis);
     assert_eq!(engine.past_pruning_point(0).expect("pp0"), Some(genesis));
 
-    let make_child = |parent_hash: Hash, parent_bits: u32, parent_bs: u64, parent_bw, parent_daa: u64, ts: u64, tag: u8| {
+    let make_child = |parent_hash: Hash,
+                      parent_bits: u32,
+                      parent_bs: u64,
+                      parent_bw,
+                      parent_daa: u64,
+                      ts: u64,
+                      tag: u8| {
         let bs = parent_bs + 1;
         let daa = parent_daa + 1;
         let subsidy = engine.calc_block_subsidy(daa);
@@ -458,10 +464,22 @@ fn pruning_point_advances_monotonically_and_persists_history() {
 
     // At depth 4..=7 with pruning_depth=3: pp advances b1 -> b2 -> b3 -> b4 (indices 1..=4).
     assert_eq!(engine.pruning_point(), chain[3].header.hash);
-    assert_eq!(engine.past_pruning_point(1).expect("pp1"), Some(chain[0].header.hash));
-    assert_eq!(engine.past_pruning_point(2).expect("pp2"), Some(chain[1].header.hash));
-    assert_eq!(engine.past_pruning_point(3).expect("pp3"), Some(chain[2].header.hash));
-    assert_eq!(engine.past_pruning_point(4).expect("pp4"), Some(chain[3].header.hash));
+    assert_eq!(
+        engine.past_pruning_point(1).expect("pp1"),
+        Some(chain[0].header.hash)
+    );
+    assert_eq!(
+        engine.past_pruning_point(2).expect("pp2"),
+        Some(chain[1].header.hash)
+    );
+    assert_eq!(
+        engine.past_pruning_point(3).expect("pp3"),
+        Some(chain[2].header.hash)
+    );
+    assert_eq!(
+        engine.past_pruning_point(4).expect("pp4"),
+        Some(chain[3].header.hash)
+    );
 
     // Submitting a shorter competing fork off b2 MUST NOT regress pruning point or switch forks.
     let f3 = make_child(
@@ -477,7 +495,12 @@ fn pruning_point_advances_monotonically_and_persists_history() {
     assert_eq!(engine.pruning_point(), chain[3].header.hash);
 
     // Persisted pruning point survives reloading ConsensusEngine over the same store.
-    let stored_pp = engine.storage().pruning.get().expect("read pruning").expect("present");
+    let stored_pp = engine
+        .storage()
+        .pruning
+        .get()
+        .expect("read pruning")
+        .expect("present");
     assert_eq!(stored_pp.pruning_point, chain[3].header.hash);
     assert_eq!(stored_pp.index, 4);
 }
@@ -564,13 +587,43 @@ fn prune_finalized_block_bodies_respects_bounds_and_preserves_state() {
 
     // Prune at most 2 bodies strictly below pp: b3 (chain[2]) and b2 (chain[1]).
     assert_eq!(engine.prune_finalized_block_bodies(2).expect("prune 2"), 2);
-    assert_eq!(engine.storage().block_txs.get(chain[2].header.hash).expect("b3"), None);
-    assert_eq!(engine.storage().block_txs.get(chain[1].header.hash).expect("b2"), None);
-    assert!(engine.storage().block_txs.has(chain[0].header.hash).expect("b1 still present"));
+    assert_eq!(
+        engine
+            .storage()
+            .block_txs
+            .get(chain[2].header.hash)
+            .expect("b3"),
+        None
+    );
+    assert_eq!(
+        engine
+            .storage()
+            .block_txs
+            .get(chain[1].header.hash)
+            .expect("b2"),
+        None
+    );
+    assert!(
+        engine
+            .storage()
+            .block_txs
+            .has(chain[0].header.hash)
+            .expect("b1 still present")
+    );
 
     // Prune remaining body strictly below pp: b1 (chain[0]); stops before genesis.
-    assert_eq!(engine.prune_finalized_block_bodies(10).expect("prune rest"), 1);
-    assert_eq!(engine.storage().block_txs.get(chain[0].header.hash).expect("b1"), None);
+    assert_eq!(
+        engine.prune_finalized_block_bodies(10).expect("prune rest"),
+        1
+    );
+    assert_eq!(
+        engine
+            .storage()
+            .block_txs
+            .get(chain[0].header.hash)
+            .expect("b1"),
+        None
+    );
     assert!(
         engine
             .get_block(chain[0].header.hash)
@@ -581,18 +634,41 @@ fn prune_finalized_block_bodies_respects_bounds_and_preserves_state() {
     );
 
     // Idempotent once all bodies strictly below pp (excluding genesis) are removed.
-    assert_eq!(engine.prune_finalized_block_bodies(10).expect("prune again"), 0);
+    assert_eq!(
+        engine
+            .prune_finalized_block_bodies(10)
+            .expect("prune again"),
+        0
+    );
 
     // pruning_point itself, active blocks above pp, and genesis retain full bodies.
     for blk in &chain[3..] {
-        assert!(!engine.get_block(blk.header.hash).expect("get").expect("some").transactions.is_empty());
+        assert!(
+            !engine
+                .get_block(blk.header.hash)
+                .expect("get")
+                .expect("some")
+                .transactions
+                .is_empty()
+        );
     }
-    assert!(engine.storage().block_txs.has(genesis).expect("genesis body retained"));
+    assert!(
+        engine
+            .storage()
+            .block_txs
+            .has(genesis)
+            .expect("genesis body retained")
+    );
 
     // Headers, GHOSTDAG, reachability, sink, pruning_point, and QuHash384 UTXO set stay intact.
     for blk in &chain {
         assert!(engine.get_header(blk.header.hash).expect("hdr").is_some());
-        assert!(engine.ghostdag_data(&blk.header.hash).expect("gd").is_some());
+        assert!(
+            engine
+                .ghostdag_data(&blk.header.hash)
+                .expect("gd")
+                .is_some()
+        );
     }
     assert!(
         engine
@@ -622,10 +698,7 @@ fn quhash384_snapshot_export_and_verify_detects_tampering_and_max_events() {
     use jio_database::MemoryStore;
 
     let (engine, _genesis, _chain) = build_linear_chain_engine(4);
-    let vs = engine
-        .get_virtual_state()
-        .expect("vs")
-        .expect("vs present");
+    let vs = engine.get_virtual_state().expect("vs").expect("vs present");
     let (digest, opening, entries) = engine.export_quhash384_snapshot().expect("export");
     assert_eq!(
         crate::pipeline::virtual_processor::quhash384_commit32(&digest),
@@ -833,7 +906,12 @@ fn disk_restart_preserves_exact_quhash384_state_and_next_block_parity() {
             txs.push(sign_tx(op, entry, amt, 0));
             txs[0].outputs[0].value = subsidy + SOMPI_PER_JIO;
         }
-        let blk = build_blk(Arc::clone(&pad), &prev_hdr, base_ts + u64::from(i) * 1_000, txs);
+        let blk = build_blk(
+            Arc::clone(&pad),
+            &prev_hdr,
+            base_ts + u64::from(i) * 1_000,
+            txs,
+        );
         disk_engine.submit_block(&blk).expect("disk submit");
         twin_engine.submit_block(&blk).expect("twin submit");
         created_ops.push((cb_op, cb_entry.clone()));
@@ -856,8 +934,9 @@ fn disk_restart_preserves_exact_quhash384_state_and_next_block_parity() {
     twin_engine.submit_block(&blk9).expect("twin blk9");
     prev_hdr = blk9.header;
 
-    let (pre_digest, pre_opening, pre_entries) =
-        disk_engine.export_quhash384_snapshot().expect("pre snapshot");
+    let (pre_digest, pre_opening, pre_entries) = disk_engine
+        .export_quhash384_snapshot()
+        .expect("pre snapshot");
     let pre_commitment = disk_engine
         .get_virtual_state()
         .expect("pre vs")
@@ -876,12 +955,10 @@ fn disk_restart_preserves_exact_quhash384_state_and_next_block_parity() {
     // Drop and reopen ConsensusEngine over the same DiskStore directory.
     drop(disk_engine);
     let reopened_store = DiskStore::open(&dir).expect("reopen disk store");
-    let reopened =
-        ConsensusEngine::new(params.clone(), reopened_store).expect("reopened engine");
+    let reopened = ConsensusEngine::new(params.clone(), reopened_store).expect("reopened engine");
 
-    let (post_digest, post_opening, _post_entries) = reopened
-        .export_quhash384_snapshot()
-        .expect("post snapshot");
+    let (post_digest, post_opening, _post_entries) =
+        reopened.export_quhash384_snapshot().expect("post snapshot");
     let post_commitment = reopened
         .get_virtual_state()
         .expect("post vs")
@@ -903,24 +980,33 @@ fn disk_restart_preserves_exact_quhash384_state_and_next_block_parity() {
     reopened.submit_block(&blk10).expect("reopened blk10");
     twin_engine.submit_block(&blk10).expect("twin blk10");
 
-    let (restarted_d10, restarted_o10, _) =
-        reopened.export_quhash384_snapshot().expect("restarted snap 10");
-    let (twin_d10, twin_o10, _) =
-        twin_engine.export_quhash384_snapshot().expect("twin snap 10");
+    let (restarted_d10, restarted_o10, _) = reopened
+        .export_quhash384_snapshot()
+        .expect("restarted snap 10");
+    let (twin_d10, twin_o10, _) = twin_engine
+        .export_quhash384_snapshot()
+        .expect("twin snap 10");
     assert_eq!(restarted_d10, twin_d10);
     assert_eq!(restarted_o10, twin_o10);
     assert_eq!(
-        reopened.get_virtual_state().expect("vs").expect("some").utxo_commitment,
-        twin_engine.get_virtual_state().expect("vs").expect("some").utxo_commitment
+        reopened
+            .get_virtual_state()
+            .expect("vs")
+            .expect("some")
+            .utxo_commitment,
+        twin_engine
+            .get_virtual_state()
+            .expect("vs")
+            .expect("some")
+            .utxo_commitment
     );
 
     // Corrupting the persisted opening on disk must be strictly rejected on restart.
     drop(reopened);
     let corrupt_store = DiskStore::open(&dir).expect("open corrupt store");
-    let mut persisted =
-        crate::model::stores::load_persisted_quhash384_opening(&corrupt_store)
-            .expect("load persisted")
-            .expect("present");
+    let mut persisted = crate::model::stores::load_persisted_quhash384_opening(&corrupt_store)
+        .expect("load persisted")
+        .expect("present");
     persisted.opening.head_hash[0] ^= 0x55;
     crate::model::stores::save_persisted_quhash384_opening(&corrupt_store, &persisted)
         .expect("write corrupted opening");

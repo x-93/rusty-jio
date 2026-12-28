@@ -90,12 +90,18 @@ fn verify_input_script(
             verify_pq_signature(SigAlgorithm::Secp256k1, pk, rest, &sighash)?;
         }
         ScriptClass::PubKeyMLDSA => {
-            let end = spk.len().checked_sub(1).ok_or(TxScriptError::InvalidScript)?;
+            let end = spk
+                .len()
+                .checked_sub(1)
+                .ok_or(TxScriptError::InvalidScript)?;
             let pk = spk.get(1..end).ok_or(TxScriptError::InvalidScript)?;
             verify_pq_signature(SigAlgorithm::MlDsa65, pk, rest, &sighash)?;
         }
         ScriptClass::PubKeySLHDSA => {
-            let end = spk.len().checked_sub(1).ok_or(TxScriptError::InvalidScript)?;
+            let end = spk
+                .len()
+                .checked_sub(1)
+                .ok_or(TxScriptError::InvalidScript)?;
             let pk = spk.get(1..end).ok_or(TxScriptError::InvalidScript)?;
             verify_pq_signature(SigAlgorithm::SlhDsaShake128s, pk, rest, &sighash)?;
         }
@@ -182,8 +188,8 @@ mod tests {
         );
 
         let mut reused = SigHashReusedValues::new();
-        let sighash = calc_signature_hash(&unsigned, 0, SigHashType::All, &mut reused)
-            .expect("sighash");
+        let sighash =
+            calc_signature_hash(&unsigned, 0, SigHashType::All, &mut reused).expect("sighash");
         let sig = sk.sign(sighash.as_ref());
         let mut sig_script = Vec::with_capacity(65);
         sig_script.push(SigHashType::All.to_u8());

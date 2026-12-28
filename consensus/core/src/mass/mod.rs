@@ -220,9 +220,7 @@ pub fn infer_tx_sigop_weights(tx: &Transaction) -> Vec<SigOpWeight> {
             PQ_HASH_SLHDSA128S_SIG_SCRIPT_LEN if ss.get(1) == Some(&SIG_ALG_SLHDSA128S) => {
                 Some(SigOpWeight::SlhDsaShake128s)
             }
-            PQ_HASH_HYBRID_SIG_SCRIPT_LEN
-                if ss.get(1) == Some(&SIG_ALG_HYBRID_SECP_MLDSA65) =>
-            {
+            PQ_HASH_HYBRID_SIG_SCRIPT_LEN if ss.get(1) == Some(&SIG_ALG_HYBRID_SECP_MLDSA65) => {
                 Some(SigOpWeight::HybridSecpMlDsa65)
             }
             _ => None,
@@ -444,7 +442,10 @@ mod tests {
         // 1. ScriptHash with executable OP_CHECK_SIG_SLHDSA (0xb2) + sig_op_count = 0 bills 16_000.
         let slh_script = vec![0x01, 0x01, 0xaa, OP_CHECK_SIG_SLHDSA]; // sighash + push 0xaa + 0xb2
         let slh_tx = make_tx(slh_script, 0);
-        assert_eq!(infer_tx_sigop_weights(&slh_tx), vec![SigOpWeight::SlhDsaShake128s]);
+        assert_eq!(
+            infer_tx_sigop_weights(&slh_tx),
+            vec![SigOpWeight::SlhDsaShake128s]
+        );
         assert_eq!(
             calc_tx_compute_mass_pq(&slh_tx),
             calc_tx_compute_mass(&slh_tx) + SigOpWeight::SlhDsaShake128s.mass_units()
@@ -460,8 +461,7 @@ mod tests {
             vec![SigOpWeight::SlhDsaShake128s]
         );
         assert!(
-            calc_tx_compute_mass_pq(&exploit_1_tx)
-                >= SigOpWeight::SlhDsaShake128s.mass_units()
+            calc_tx_compute_mass_pq(&exploit_1_tx) >= SigOpWeight::SlhDsaShake128s.mass_units()
         );
 
         // 1c. SEC-002 exact exploit payload #2: sighash(0x01) + 0xb2.
@@ -471,14 +471,19 @@ mod tests {
             vec![SigOpWeight::SlhDsaShake128s]
         );
         assert!(
-            calc_tx_compute_mass_pq(&exploit_2_tx)
-                >= SigOpWeight::SlhDsaShake128s.mass_units()
+            calc_tx_compute_mass_pq(&exploit_2_tx) >= SigOpWeight::SlhDsaShake128s.mass_units()
         );
 
         // 2. Push-data payload containing 0xb2 MUST NOT be billed as OP_CHECK_SIG_SLHDSA.
         let push_b2_direct = vec![0x02, OP_CHECK_SIG_SLHDSA, OP_CHECK_SIG_HYBRID, 0x75]; // push 2 bytes, OP_DROP
         assert!(parse_script_sigop_weights(&push_b2_direct).is_empty());
-        let push_b2_pd1 = vec![OP_PUSHDATA1, 0x03, OP_CHECK_SIG_SLHDSA, OP_CHECK_SIG_PQ, OP_CHECKSIG];
+        let push_b2_pd1 = vec![
+            OP_PUSHDATA1,
+            0x03,
+            OP_CHECK_SIG_SLHDSA,
+            OP_CHECK_SIG_PQ,
+            OP_CHECKSIG,
+        ];
         assert!(parse_script_sigop_weights(&push_b2_pd1).is_empty());
         // With leading sighash byte as received by `infer_tx_sigop_weights`:
         let mut push_b2_with_sighash = vec![0x01];
@@ -495,7 +500,10 @@ mod tests {
         let mut pkh_secp = vec![0x01, SIG_ALG_SECP256K1];
         pkh_secp.resize(PQ_HASH_SECP256K1_SIG_SCRIPT_LEN, 0x55);
         let secp_tx = make_tx(pkh_secp, 0);
-        assert_eq!(infer_tx_sigop_weights(&secp_tx), vec![SigOpWeight::Classical]);
+        assert_eq!(
+            infer_tx_sigop_weights(&secp_tx),
+            vec![SigOpWeight::Classical]
+        );
         assert_eq!(
             calc_tx_compute_mass_pq(&secp_tx),
             calc_tx_compute_mass(&secp_tx) + SigOpWeight::Classical.mass_units()

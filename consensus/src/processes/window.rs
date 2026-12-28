@@ -32,8 +32,7 @@ pub fn compute_window_state<S: KeyValueStore>(
     let samples =
         collect_dag_daa_and_pmt_windows(headers, ghostdag, selected_parent, daa_len, pmt_len)?;
 
-    let past_median_time =
-        calc_past_median_time(&samples.pmt_timestamps, params.genesis.timestamp);
+    let past_median_time = calc_past_median_time(&samples.pmt_timestamps, params.genesis.timestamp);
 
     let daa_count = samples
         .daa_timestamps
@@ -110,7 +109,12 @@ impl WindowMemo {
     }
 
     /// Returns a cached [`WindowSamples`] for `(tip, daa_window_size, pmt_window_size)`.
-    pub fn get(&self, tip: Hash, daa_window_size: usize, pmt_window_size: usize) -> Option<&WindowSamples> {
+    pub fn get(
+        &self,
+        tip: Hash,
+        daa_window_size: usize,
+        pmt_window_size: usize,
+    ) -> Option<&WindowSamples> {
         self.entries.get(&(tip, daa_window_size, pmt_window_size))
     }
 
@@ -251,13 +255,8 @@ pub fn collect_dag_daa_and_pmt_windows_cached<S: KeyValueStore>(
     if let Some(cached) = memo.get(tip, daa_window_size, pmt_window_size) {
         return Ok(cached.clone());
     }
-    let samples = collect_dag_daa_and_pmt_windows(
-        headers,
-        ghostdag,
-        tip,
-        daa_window_size,
-        pmt_window_size,
-    )?;
+    let samples =
+        collect_dag_daa_and_pmt_windows(headers, ghostdag, tip, daa_window_size, pmt_window_size)?;
     memo.insert(tip, daa_window_size, pmt_window_size, samples.clone());
     Ok(samples)
 }

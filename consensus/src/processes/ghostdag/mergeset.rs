@@ -57,7 +57,8 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
         selected_parent: Hash,
         parents: &[Hash],
     ) -> Result<Vec<Hash>, DbError> {
-        let unordered = self.unordered_mergeset_without_selected_parent(selected_parent, parents)?;
+        let unordered =
+            self.unordered_mergeset_without_selected_parent(selected_parent, parents)?;
         self.sort_blocks(unordered)
     }
 

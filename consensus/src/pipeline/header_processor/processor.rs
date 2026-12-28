@@ -40,9 +40,7 @@ pub fn validate_parents_by_level(header: &Header, params: &Params) -> Result<(),
             let mut seen = HashSet::with_capacity(level.len());
             for &h in level {
                 if !seen.insert(h) {
-                    return Err(
-                        ConsensusCoreError::from(BlockError::InvalidParentsByLevel).into(),
-                    );
+                    return Err(ConsensusCoreError::from(BlockError::InvalidParentsByLevel).into());
                 }
             }
         }
@@ -67,7 +65,10 @@ impl<'a, S: KeyValueStore> HeaderProcessor<'a, S> {
         selected_parent: jio_hashes::Hash,
         sp_daa_score: u64,
     ) -> Result<u64, ConsensusError> {
-        let pmt_len = self.params.past_median_time_window_size(sp_daa_score).max(1);
+        let pmt_len = self
+            .params
+            .past_median_time_window_size(sp_daa_score)
+            .max(1);
         let samples = collect_dag_daa_and_pmt_windows(
             &self.storage.headers,
             &self.storage.ghostdag,
@@ -340,7 +341,10 @@ mod tests {
                 Hash::ZERO,
             ),
         );
-        assert!(hp.validate_header_stage(&valid_sibling, Arc::clone(&pad)).is_ok());
+        assert!(
+            hp.validate_header_stage(&valid_sibling, Arc::clone(&pad))
+                .is_ok()
+        );
 
         // A sibling with timestamp <= genesis.timestamp MUST fail with TimeTooOld (not ZeroTimestamp).
         let stale_sibling = mine_hdr(
@@ -361,7 +365,10 @@ mod tests {
             ),
         );
         assert_eq!(
-            hp.validate_header_stage(&stale_sibling, engine.epoch_scratchpad(engine.epoch_seed()).expect("pad")),
+            hp.validate_header_stage(
+                &stale_sibling,
+                engine.epoch_scratchpad(engine.epoch_seed()).expect("pad")
+            ),
             Err(ConsensusError::Core(ConsensusCoreError::TimeTooOld {
                 timestamp: params.genesis.timestamp,
                 past_median_time: params.genesis.timestamp,

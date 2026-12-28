@@ -8,7 +8,9 @@ use jio_consensus_core::header::Header;
 use jio_consensus_core::mass::calc_tx_compute_mass;
 use jio_consensus_core::subnets::SubnetworkId;
 use jio_consensus_core::tx::script_public_key::ScriptPublicKey;
-use jio_consensus_core::tx::{Transaction, TransactionInput, TransactionOutpoint, TransactionOutput};
+use jio_consensus_core::tx::{
+    Transaction, TransactionInput, TransactionOutpoint, TransactionOutput,
+};
 use jio_hashes::Hash;
 use jio_merkle::calc_merkle_root;
 
@@ -34,7 +36,10 @@ fn sample_tx(seed: u64) -> Transaction {
 
 fn sample_block(tx_count: usize) -> Block {
     let txs: Vec<Transaction> = (1..=tx_count as u64).map(sample_tx).collect();
-    let tx_hashes: Vec<Hash> = txs.iter().map(jio_consensus_core::hashing::tx::hash).collect();
+    let tx_hashes: Vec<Hash> = txs
+        .iter()
+        .map(jio_consensus_core::hashing::tx::hash)
+        .collect();
     let merkle = calc_merkle_root(&tx_hashes);
     let header = Header::new_finalized(
         BLOCK_VERSION,

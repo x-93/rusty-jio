@@ -41,9 +41,7 @@ where
     }
 
     // Ensure the earliest reachable ancestor (e.g., genesis) is included when space remains.
-    if locator.len() < effective_limit
-        && locator.last().copied() != Some(last_seen_hash)
-    {
+    if locator.len() < effective_limit && locator.last().copied() != Some(last_seen_hash) {
         locator.push(last_seen_hash);
     }
 

@@ -479,12 +479,11 @@ impl CompactHeaderBatch {
     /// Writes a 4-byte length-prefixed compact header frame to `writer`.
     pub fn write_frame<W: Write>(&self, writer: &mut W) -> Result<usize, CompactHeaderFrameError> {
         let payload = self.encode()?;
-        let len = u32::try_from(payload.len()).map_err(|_| {
-            CompactHeaderFrameError::FrameTooLarge {
+        let len =
+            u32::try_from(payload.len()).map_err(|_| CompactHeaderFrameError::FrameTooLarge {
                 actual: payload.len(),
                 max: MAX_COMPACT_HEADER_FRAME_BYTES,
-            }
-        })?;
+            })?;
         writer.write_all(&len.to_le_bytes())?;
         writer.write_all(&payload)?;
         writer.flush()?;
@@ -546,8 +545,9 @@ impl CompactHeaderBatch {
         let base_timestamp_ms =
             u64::from_le_bytes(frame[5..13].try_into().expect("fixed 8-byte slice"));
         let ref_bits = u32::from_le_bytes(frame[13..17].try_into().expect("fixed 4-byte slice"));
-        let count =
-            usize::from(u16::from_le_bytes(frame[17..19].try_into().expect("fixed 2-byte slice")));
+        let count = usize::from(u16::from_le_bytes(
+            frame[17..19].try_into().expect("fixed 2-byte slice"),
+        ));
         if count == 0 || count > MAX_COMPACT_HEADERS_PER_BATCH {
             return Err(CompactHeaderFrameError::InvalidBatchCount {
                 count,
@@ -686,20 +686,20 @@ impl<'a> CompactHeaderBatchIter<'a> {
             });
         }
         let parents = if flags & FLAG_SHORT_PARENTS != 0 {
-            let needed = parent_count
-                .checked_mul(SHORT_PARENT_ID_BYTES)
-                .ok_or(CompactHeaderFrameError::InvalidParentCount {
+            let needed = parent_count.checked_mul(SHORT_PARENT_ID_BYTES).ok_or(
+                CompactHeaderFrameError::InvalidParentCount {
                     count: parent_count,
                     max: MAX_COMPACT_PARENTS,
-                })?;
+                },
+            )?;
             ParentRef::Short(self.take(needed)?)
         } else {
-            let needed = parent_count
-                .checked_mul(32)
-                .ok_or(CompactHeaderFrameError::InvalidParentCount {
+            let needed = parent_count.checked_mul(32).ok_or(
+                CompactHeaderFrameError::InvalidParentCount {
                     count: parent_count,
                     max: MAX_COMPACT_PARENTS,
-                })?;
+                },
+            )?;
             ParentRef::Full(self.take(needed)?)
         };
         let consumed = start_len - self.rest.len();

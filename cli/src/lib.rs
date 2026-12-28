@@ -51,7 +51,8 @@ mod tests {
         let wallet_path = dir.join("test.wallet");
         let p = wallet_path.to_string_lossy();
 
-        let created = execute_command(&format!("wallet create {p} secret123 devnet"), None).unwrap();
+        let created =
+            execute_command(&format!("wallet create {p} secret123 devnet"), None).unwrap();
         assert!(created.contains("jiotest:"));
         assert!(created.contains("Phrase:"));
 

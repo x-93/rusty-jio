@@ -859,8 +859,10 @@ impl<'a, S: KeyValueStore> VirtualProcessor<'a, S> {
             for (op, entry) in &chain_delta_diff.add {
                 live_map.insert(*op, entry.clone());
             }
-            let rebuilt = seed_quhash384_from_entries(live_map.into_iter().collect())
-                .map_err(|err| VirtualProcessorError::Database(DbError::Backend(err.to_string())))?;
+            let rebuilt =
+                seed_quhash384_from_entries(live_map.into_iter().collect()).map_err(|err| {
+                    VirtualProcessorError::Database(DbError::Backend(err.to_string()))
+                })?;
             return Ok((rebuilt.clone(), vec![(new_vsp, rebuilt)]));
         };
 
@@ -871,8 +873,9 @@ impl<'a, S: KeyValueStore> VirtualProcessor<'a, S> {
                 .utxo_diffs
                 .get(h)?
                 .ok_or(VirtualProcessorError::MissingBlockData(h))?;
-            apply_utxo_diff_to_quhash384(&mut state, &diff)
-                .map_err(|err| VirtualProcessorError::Database(DbError::Backend(err.to_string())))?;
+            apply_utxo_diff_to_quhash384(&mut state, &diff).map_err(|err| {
+                VirtualProcessorError::Database(DbError::Backend(err.to_string()))
+            })?;
             new_checkpoints.push((h, state.clone()));
         }
 

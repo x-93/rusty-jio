@@ -194,8 +194,11 @@ fn bench_dag_hot_paths(c: &mut Criterion) {
     let mut reach_group = c.benchmark_group("dag_reachability");
     reach_group.bench_function("is_dag_ancestor_chain_hit", |b| {
         b.iter(|| {
-            inq.is_dag_ancestor_of(black_box(dag_16.chain_pair.0), black_box(dag_16.chain_pair.1))
-                .expect("chain query")
+            inq.is_dag_ancestor_of(
+                black_box(dag_16.chain_pair.0),
+                black_box(dag_16.chain_pair.1),
+            )
+            .expect("chain query")
         })
     });
     reach_group.bench_function("is_dag_ancestor_non_chain_fcs", |b| {

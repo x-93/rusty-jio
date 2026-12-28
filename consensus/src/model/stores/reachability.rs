@@ -264,8 +264,7 @@ mod tests {
         assert_eq!(backing.gets(), 1);
 
         // Zero-capacity policy disables caching cleanly while preserving persistence.
-        let uncached =
-            DbReachabilityStore::new(Arc::clone(&backing), CachePolicy { max_items: 0 });
+        let uncached = DbReachabilityStore::new(Arc::clone(&backing), CachePolicy { max_items: 0 });
         assert_eq!(uncached.get_reindex_root().unwrap(), Some(root2));
         assert_eq!(backing.gets(), 2);
         assert_eq!(uncached.get_reindex_root().unwrap(), Some(root2));

@@ -44,10 +44,7 @@ fn assert_fcs_invariants(store: &DbReachabilityStore<MemoryStore>, nodes: &[Hash
     }
 }
 
-fn assert_matches_oracle(
-    inquirer: &ReachabilityInquirer<'_, MemoryStore>,
-    oracle: &DagOracle,
-) {
+fn assert_matches_oracle(inquirer: &ReachabilityInquirer<'_, MemoryStore>, oracle: &DagOracle) {
     let nodes = oracle.nodes();
     for &anc in nodes {
         for &desc in nodes {
@@ -101,9 +98,21 @@ fn dag_reachability_tracks_chain_and_merge_ancestors() {
     assert!(inquirer.is_dag_ancestor_of(b, m).expect("b dag->m"));
     assert!(!inquirer.is_dag_ancestor_of(a, b).expect("a not->b"));
     assert!(!inquirer.is_dag_ancestor_of(m, a).expect("m not->a"));
-    assert!(!inquirer.is_dag_ancestor_of(Hash::from_u64_word(999), m).expect("missing anc"));
-    assert!(!inquirer.is_dag_ancestor_of(g, Hash::from_u64_word(999)).expect("missing desc"));
-    assert!(!inquirer.is_dag_ancestor_of(Hash::from_u64_word(999), Hash::from_u64_word(999)).expect("missing self"));
+    assert!(
+        !inquirer
+            .is_dag_ancestor_of(Hash::from_u64_word(999), m)
+            .expect("missing anc")
+    );
+    assert!(
+        !inquirer
+            .is_dag_ancestor_of(g, Hash::from_u64_word(999))
+            .expect("missing desc")
+    );
+    assert!(
+        !inquirer
+            .is_dag_ancestor_of(Hash::from_u64_word(999), Hash::from_u64_word(999))
+            .expect("missing self")
+    );
 }
 
 #[test]
@@ -146,11 +155,31 @@ fn multi_hop_indirect_chain_ancestor_through_merge_and_descendant() {
     tree.add_dag_block(d2, d1, &[]).expect("d2");
     oracle.add_node(d2, &[d1]);
 
-    assert!(inquirer.is_dag_ancestor_of(chain_anc1, m).expect("chain_anc1->m"));
-    assert!(inquirer.is_dag_ancestor_of(chain_anc1, d2).expect("chain_anc1->d2"));
-    assert!(inquirer.is_dag_ancestor_of(chain_anc2, d1).expect("chain_anc2->d1"));
-    assert!(!inquirer.is_dag_ancestor_of(a, chain_anc1).expect("a not->chain_anc1"));
-    assert!(!inquirer.is_dag_ancestor_of(d2, chain_anc1).expect("d2 not->chain_anc1"));
+    assert!(
+        inquirer
+            .is_dag_ancestor_of(chain_anc1, m)
+            .expect("chain_anc1->m")
+    );
+    assert!(
+        inquirer
+            .is_dag_ancestor_of(chain_anc1, d2)
+            .expect("chain_anc1->d2")
+    );
+    assert!(
+        inquirer
+            .is_dag_ancestor_of(chain_anc2, d1)
+            .expect("chain_anc2->d1")
+    );
+    assert!(
+        !inquirer
+            .is_dag_ancestor_of(a, chain_anc1)
+            .expect("a not->chain_anc1")
+    );
+    assert!(
+        !inquirer
+            .is_dag_ancestor_of(d2, chain_anc1)
+            .expect("d2 not->chain_anc1")
+    );
 
     assert_fcs_invariants(&store, oracle.nodes());
     assert_matches_oracle(&inquirer, &oracle);
@@ -299,11 +328,7 @@ fn fcs_dominance_compaction_replaces_equal_start_and_subsumed_intervals() {
     tree.add_dag_block(m_d, d, &[b]).expect("m_d");
     tree.add_dag_block(m_e, e, &[b]).expect("m_e");
 
-    let b_fcs_before = store
-        .get(b)
-        .expect("get b")
-        .expect("b")
-        .future_covering_set;
+    let b_fcs_before = store.get(b).expect("get b").expect("b").future_covering_set;
     assert_eq!(b_fcs_before, vec![m_d, m_e]);
     assert_fcs_invariants(&store, &[g, a, b, c, d, e, m_d, m_e]);
 
@@ -319,11 +344,7 @@ fn fcs_dominance_compaction_replaces_equal_start_and_subsumed_intervals() {
     let m_d2 = Hash::from_u64_word(12);
     tree.add_dag_block_with_mergeset(m_d2, d, &[b])
         .expect("m_d2");
-    let b_fcs_after = store
-        .get(b)
-        .expect("get b")
-        .expect("b")
-        .future_covering_set;
+    let b_fcs_after = store.get(b).expect("get b").expect("b").future_covering_set;
     assert_eq!(b_fcs_after, vec![d, e]);
     assert!(inq.is_dag_ancestor_of(b, m_d2).expect("b->m_d2"));
 }
@@ -412,10 +433,26 @@ fn reindex_root_advances_on_deep_chain_and_preserves_all_queries() {
 
     // Ancestor queries across genesis, reindex_root, and tip must stay 100% accurate.
     assert!(inquirer.is_dag_ancestor_of(genesis, rr).expect("g->rr"));
-    assert!(inquirer.is_dag_ancestor_of(rr, Hash::from_u64_word(total_blocks)).expect("rr->tip"));
-    assert!(inquirer.is_dag_ancestor_of(genesis, Hash::from_u64_word(total_blocks)).expect("g->tip"));
-    assert!(!inquirer.is_dag_ancestor_of(Hash::from_u64_word(total_blocks), genesis).expect("tip not->g"));
-    assert!(!inquirer.is_dag_ancestor_of(Hash::from_u64_word(total_blocks), rr).expect("tip not->rr"));
+    assert!(
+        inquirer
+            .is_dag_ancestor_of(rr, Hash::from_u64_word(total_blocks))
+            .expect("rr->tip")
+    );
+    assert!(
+        inquirer
+            .is_dag_ancestor_of(genesis, Hash::from_u64_word(total_blocks))
+            .expect("g->tip")
+    );
+    assert!(
+        !inquirer
+            .is_dag_ancestor_of(Hash::from_u64_word(total_blocks), genesis)
+            .expect("tip not->g")
+    );
+    assert!(
+        !inquirer
+            .is_dag_ancestor_of(Hash::from_u64_word(total_blocks), rr)
+            .expect("tip not->rr")
+    );
 }
 
 #[test]
@@ -453,7 +490,10 @@ fn slack_exhaustion_on_tight_deep_chain_advances_reindex_root_bounded() {
         .get_reindex_root()
         .expect("get rr")
         .expect("rr exists");
-    assert_ne!(rr, root, "reindex_root must move off root on tight deep chain");
+    assert_ne!(
+        rr, root,
+        "reindex_root must move off root on tight deep chain"
+    );
 
     for &low in &[1_u64, 50, 100, 150, 200] {
         for &high in &[low + 1, 250, total_blocks] {

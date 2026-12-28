@@ -310,10 +310,9 @@ impl CoinbaseManager {
         }
 
         // Note that this calculation implicitly assumes that block per second = 1 (by assuming daa score diff is in second units).
-        let months_since_deflationary_phase_started = usize::try_from(
-            (daa_score - self.deflationary_phase_daa_score) / SECONDS_PER_MONTH,
-        )
-        .unwrap_or(usize::MAX);
+        let months_since_deflationary_phase_started =
+            usize::try_from((daa_score - self.deflationary_phase_daa_score) / SECONDS_PER_MONTH)
+                .unwrap_or(usize::MAX);
         if months_since_deflationary_phase_started >= SUBSIDY_BY_MONTH_TABLE.len() {
             SUBSIDY_BY_MONTH_TABLE.last().copied().unwrap_or(0)
         } else {
@@ -343,25 +342,27 @@ fn deserialize_coinbase_payload_with_limits(
 
     let mut parser = PayloadParser::new(payload);
 
-    let blue_score = u64::from_le_bytes(
-        parser
-            .take_array::<LENGTH_OF_BLUE_SCORE>()
-            .ok_or(CoinbaseError::PayloadLenBelowMin(payload.len(), MIN_PAYLOAD_LENGTH))?,
-    );
-    let subsidy = u64::from_le_bytes(
-        parser
-            .take_array::<LENGTH_OF_SUBSIDY>()
-            .ok_or(CoinbaseError::PayloadLenBelowMin(payload.len(), MIN_PAYLOAD_LENGTH))?,
-    );
+    let blue_score = u64::from_le_bytes(parser.take_array::<LENGTH_OF_BLUE_SCORE>().ok_or(
+        CoinbaseError::PayloadLenBelowMin(payload.len(), MIN_PAYLOAD_LENGTH),
+    )?);
+    let subsidy = u64::from_le_bytes(parser.take_array::<LENGTH_OF_SUBSIDY>().ok_or(
+        CoinbaseError::PayloadLenBelowMin(payload.len(), MIN_PAYLOAD_LENGTH),
+    )?);
     let script_pub_key_version = u16::from_le_bytes(
         parser
             .take_array::<LENGTH_OF_SCRIPT_PUB_KEY_VERSION>()
-            .ok_or(CoinbaseError::PayloadLenBelowMin(payload.len(), MIN_PAYLOAD_LENGTH))?,
+            .ok_or(CoinbaseError::PayloadLenBelowMin(
+                payload.len(),
+                MIN_PAYLOAD_LENGTH,
+            ))?,
     );
     let script_pub_key_len = u8::from_le_bytes(
         parser
             .take_array::<LENGTH_OF_SCRIPT_PUB_KEY_LENGTH>()
-            .ok_or(CoinbaseError::PayloadLenBelowMin(payload.len(), MIN_PAYLOAD_LENGTH))?,
+            .ok_or(CoinbaseError::PayloadLenBelowMin(
+                payload.len(),
+                MIN_PAYLOAD_LENGTH,
+            ))?,
     );
 
     if script_pub_key_len > max_script_pub_key_len {
@@ -378,12 +379,12 @@ fn deserialize_coinbase_payload_with_limits(
         ));
     }
 
-    let script_bytes = parser
-        .take(script_pub_key_len as usize)
-        .ok_or(CoinbaseError::PayloadCantContainScriptPublicKey(
+    let script_bytes = parser.take(script_pub_key_len as usize).ok_or(
+        CoinbaseError::PayloadCantContainScriptPublicKey(
             payload.len(),
             MIN_PAYLOAD_LENGTH + script_pub_key_len as usize,
-        ))?;
+        ),
+    )?;
     let script_public_key = ScriptPublicKey::new(script_pub_key_version, script_bytes.to_vec());
     let extra_data = parser.remaining;
 
@@ -398,7 +399,10 @@ fn deserialize_coinbase_payload_with_limits(
 }
 
 /// Computes the block subsidy in sompi at `daa_score` for `params` using [`CoinbaseManager`].
-pub fn calc_block_subsidy(params: &jio_consensus_core::config::params::Params, daa_score: u64) -> u64 {
+pub fn calc_block_subsidy(
+    params: &jio_consensus_core::config::params::Params,
+    daa_score: u64,
+) -> u64 {
     CoinbaseManager::new(
         DEFAULT_MAX_COINBASE_SCRIPT_PUBKEY_LEN,
         LEGACY_MAX_COINBASE_PAYLOAD_LEN,

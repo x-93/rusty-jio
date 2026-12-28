@@ -2,7 +2,9 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use jio_hashes::{Hasher, TransactionSigningHash};
-use jio_txscript::{ScriptBuilder, ScriptEngine, SigAlgorithm, standard::TX_SIG_CONTEXT, verify_pq_signature};
+use jio_txscript::{
+    ScriptBuilder, ScriptEngine, SigAlgorithm, standard::TX_SIG_CONTEXT, verify_pq_signature,
+};
 use k256::schnorr::signature::Signer as _;
 use ml_dsa::{Keypair as _, MlDsa65, Seed, SigningKey as MlDsaSigningKey};
 
@@ -76,7 +78,11 @@ fn bench_txscript(c: &mut Criterion) {
         b.iter(|| {
             let mut engine = ScriptEngine::new();
             engine
-                .execute(black_box(&sig_script), black_box(&pk_script), black_box(&sighash))
+                .execute(
+                    black_box(&sig_script),
+                    black_box(&pk_script),
+                    black_box(&sighash),
+                )
                 .expect("execute")
         })
     });

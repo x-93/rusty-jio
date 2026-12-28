@@ -29,7 +29,10 @@ fn main() {
 
     let client = WrpcClient::new(addr, WrpcEncoding::Json);
     if args.is_empty() || (args.len() == 1 && args[0] == "shell") {
-        println!("jio-cli {} (connected to {addr}). Type 'help' or 'exit'.", env!("CARGO_PKG_VERSION"));
+        println!(
+            "jio-cli {} (connected to {addr}). Type 'help' or 'exit'.",
+            env!("CARGO_PKG_VERSION")
+        );
         let stdin = io::stdin();
         let mut stdout = io::stdout();
         for line in stdin.lock().lines() {

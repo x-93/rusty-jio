@@ -204,10 +204,7 @@ fn assign_intervals_iterative<S: KeyValueStore>(
         };
         let other_slack = children_slack.saturating_sub(path_reserve);
         let mut other_weight = 0_u64;
-        let last_other_idx = data
-            .children
-            .iter()
-            .rposition(|&c| Some(c) != path_child);
+        let last_other_idx = data.children.iter().rposition(|&c| Some(c) != path_child);
         for &child in &data.children {
             if Some(child) != path_child {
                 other_weight = other_weight.saturating_add(checked_size(sizes, child)?);

@@ -74,14 +74,10 @@ impl<'a, S: KeyValueStore> PruningProcessor<'a, S> {
         &self,
         selected_tip: Hash,
     ) -> Result<Option<PruningPointInfo>, ConsensusError> {
-        let current = self
-            .storage
-            .pruning
-            .get()?
-            .unwrap_or(PruningPointInfo {
-                pruning_point: self.params.genesis.hash,
-                index: 0,
-            });
+        let current = self.storage.pruning.get()?.unwrap_or(PruningPointInfo {
+            pruning_point: self.params.genesis.hash,
+            index: 0,
+        });
 
         let Some(candidate) = find_pruning_candidate(
             &self.storage.ghostdag,

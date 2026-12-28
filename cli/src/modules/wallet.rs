@@ -41,7 +41,10 @@ pub fn handle_wallet_command(
 ) -> Option<Result<String, String>> {
     match cmd {
         "address" => {
-            let account_idx = rest.first().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let account_idx = rest
+                .first()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
             let address_idx = rest.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
             let entropy = match random_bytes_32() {
                 Ok(e) => e,
@@ -104,7 +107,9 @@ fn handle_wallet_subcommand(rest: &[&str]) -> Result<String, String> {
     match sub {
         "create" => {
             if args.len() < 2 {
-                return Err("usage: wallet create <PATH> <PASSWORD> [devnet|testnet|mainnet]".into());
+                return Err(
+                    "usage: wallet create <PATH> <PASSWORD> [devnet|testnet|mainnet]".into(),
+                );
             }
             let path = Path::new(args[0]);
             let password = resolve_password(args[1])?;
@@ -135,7 +140,8 @@ fn handle_wallet_subcommand(rest: &[&str]) -> Result<String, String> {
             }
             let path = Path::new(args[0]);
             let password = resolve_password(args[1])?;
-            let (meta, entropy) = load_encrypted_wallet(path, &password).map_err(|e| e.to_string())?;
+            let (meta, entropy) =
+                load_encrypted_wallet(path, &password).map_err(|e| e.to_string())?;
             let prefix = if meta.network == "mainnet" {
                 Prefix::Mainnet
             } else {
@@ -162,7 +168,9 @@ fn handle_wallet_subcommand(rest: &[&str]) -> Result<String, String> {
 
 fn handle_send(rest: &[&str], rpc: Option<&dyn RpcApi>) -> Result<String, String> {
     if rest.len() < 4 {
-        return Err("usage: send <WALLET_PATH> <PASSWORD> <TO_ADDR> <AMOUNT_SOMPI> [FEE_SOMPI]".into());
+        return Err(
+            "usage: send <WALLET_PATH> <PASSWORD> <TO_ADDR> <AMOUNT_SOMPI> [FEE_SOMPI]".into(),
+        );
     }
     let client = rpc.ok_or("no RPC endpoint connected")?;
     let wallet_path = Path::new(rest[0]);
@@ -185,14 +193,9 @@ fn handle_send(rest: &[&str], rpc: Option<&dyn RpcApi>) -> Result<String, String
     } else {
         Prefix::Testnet
     };
-    let acct = derive_account_from_entropy(
-        &entropy,
-        "",
-        meta.account_index,
-        meta.address_index,
-        prefix,
-    )
-    .map_err(|e| e.to_string())?;
+    let acct =
+        derive_account_from_entropy(&entropy, "", meta.account_index, meta.address_index, prefix)
+            .map_err(|e| e.to_string())?;
 
     let from_addr = acct.address().encode();
     let utxo_resp = client

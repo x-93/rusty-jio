@@ -262,7 +262,10 @@ impl<S: KeyValueStore + 'static> Service for P2pService<S> {
                         if dial_shutdown.is_triggered() {
                             break;
                         }
-                        log_info(&format!("Reconnecting to outbound peer {peer} in {:?}", backoff));
+                        log_info(&format!(
+                            "Reconnecting to outbound peer {peer} in {:?}",
+                            backoff
+                        ));
                         let mut remaining = backoff;
                         while !remaining.is_zero() && !dial_shutdown.is_triggered() {
                             let step = remaining.min(Duration::from_millis(200));
@@ -525,10 +528,9 @@ impl<S: KeyValueStore + 'static> Service for CpuMinerService<S> {
     fn start(&mut self) -> Result<(), CoreError> {
         let miner_node = Arc::clone(&self.node);
         let shutdown = self.shutdown.clone();
-        let miner_addr = self
-            .mining_address
-            .clone()
-            .unwrap_or_else(|| Address::from_pq_pubkey(self.prefix, 0x02, b"jiopad-miner").encode());
+        let miner_addr = self.mining_address.clone().unwrap_or_else(|| {
+            Address::from_pq_pubkey(self.prefix, 0x02, b"jiopad-miner").encode()
+        });
         log_info(&format!("CPU miner enabled (pay_address={miner_addr})"));
         let handle = thread::Builder::new()
             .name(self.name().to_string())
@@ -714,7 +716,11 @@ mod tests {
         }
 
         let mut req = Fragmented {
-            chunks: &[b"GET /hea", b"lth?verbose=1 HTTP/1.1\r\n", b"Host: x\r\n\r\n"],
+            chunks: &[
+                b"GET /hea",
+                b"lth?verbose=1 HTTP/1.1\r\n",
+                b"Host: x\r\n\r\n",
+            ],
             idx: 0,
         };
         let line = read_http_request_line(&mut req);

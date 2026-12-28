@@ -99,8 +99,8 @@ pub fn derive_account_from_entropy(
     address_index: u32,
     prefix: Prefix,
 ) -> Result<WalletAccount, WalletError> {
-    let seed = Seed::from_entropy(entropy, passphrase)
-        .map_err(|e| WalletError::Key(e.to_string()))?;
+    let seed =
+        Seed::from_entropy(entropy, passphrase).map_err(|e| WalletError::Key(e.to_string()))?;
     Ok(WalletAccount::from_master_seed(
         seed.as_bytes(),
         account_index,

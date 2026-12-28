@@ -201,8 +201,14 @@ mod tests {
     #[test]
     fn compact_target_edge_cases() {
         assert_eq!(Uint256::from_compact_target_bits(0), Uint256::ZERO);
-        assert_eq!(Uint256::from_compact_target_bits(0x0100_0001), Uint256::ZERO);
-        assert_ne!(Uint256::from_compact_target_bits(0x207f_ffff), Uint256::ZERO);
+        assert_eq!(
+            Uint256::from_compact_target_bits(0x0100_0001),
+            Uint256::ZERO
+        );
+        assert_ne!(
+            Uint256::from_compact_target_bits(0x207f_ffff),
+            Uint256::ZERO
+        );
         assert_eq!(
             Uint256::from_compact_target_bits(0x0101_0000),
             Uint256::from_u64(1)

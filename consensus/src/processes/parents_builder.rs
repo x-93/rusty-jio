@@ -173,20 +173,11 @@ mod tests {
         // Ancestor C (level 2)
         let c = Hash::from_u64_word(30);
         // Direct parent P1 (level 1): inherits [A, B] at level 2 and [A] at level 3.
-        let p1 = mk_header(
-            100,
-            vec![vec![b], vec![b], vec![a, b], vec![a]],
-        );
+        let p1 = mk_header(100, vec![vec![b], vec![b], vec![a, b], vec![a]]);
         // Direct parent P2 (level 0): inherits [C] at level 1, [A, C] at level 2, [A] at level 3.
-        let p2 = mk_header(
-            200,
-            vec![vec![c], vec![c], vec![a, c], vec![a]],
-        );
+        let p2 = mk_header(200, vec![vec![c], vec![c], vec![a, c], vec![a]]);
         // Direct parent P3 (level 2): promoted directly into levels 1 and 2; inherits [A] at level 3.
-        let p3 = mk_header(
-            300,
-            vec![vec![a], vec![a], vec![a], vec![a]],
-        );
+        let p3 = mk_header(300, vec![vec![a], vec![a], vec![a], vec![a]]);
 
         let levels_fwd = build_parents_by_level_with_levels(
             &[p1.hash, p2.hash, p3.hash, p1.hash], // includes duplicate

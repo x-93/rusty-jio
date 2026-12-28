@@ -115,7 +115,10 @@ mod tests {
         let empty = LtHash::new();
         assert_eq!(empty.to_bytes(), [0u8; LTHASH_BYTES]);
         assert_eq!(LtHash::default(), empty);
-        assert_eq!(empty.digest(), *blake3::hash(&[0u8; LTHASH_BYTES]).as_bytes());
+        assert_eq!(
+            empty.digest(),
+            *blake3::hash(&[0u8; LTHASH_BYTES]).as_bytes()
+        );
         assert!(LtHash::try_from_slice(&[0u8; LTHASH_BYTES - 1]).is_err());
         assert!(LtHash::try_from_slice(&[0u8; LTHASH_BYTES + 1]).is_err());
 

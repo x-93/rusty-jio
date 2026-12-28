@@ -88,7 +88,12 @@ impl ScriptEngine {
     }
 
     /// Executes `sig_script` then `pubkey_script`, requiring a single truthy item on the stack.
-    pub fn execute(&mut self, sig_script: &[u8], pubkey_script: &[u8], sighash: &Hash) -> Result<()> {
+    pub fn execute(
+        &mut self,
+        sig_script: &[u8],
+        pubkey_script: &[u8],
+        sighash: &Hash,
+    ) -> Result<()> {
         self.execute_script(sig_script, sighash)?;
         self.execute_script(pubkey_script, sighash)?;
         let top = self.stack.pop()?;

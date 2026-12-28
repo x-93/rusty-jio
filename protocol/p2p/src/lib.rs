@@ -75,8 +75,8 @@ mod tests {
 
     #[test]
     fn handshake_rejects_oversized_frame() {
-        use std::io::Write;
         use crate::common::MAX_HANDSHAKE_FRAME_BYTES;
+        use std::io::Write;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -84,7 +84,9 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let local = sample_version("jio-devnet", ProtocolVersion::V6);
             let err = perform_responder_handshake(&mut stream, &local).unwrap_err();
-            assert!(matches!(err, P2pError::FrameTooLarge(n) if n == MAX_HANDSHAKE_FRAME_BYTES + 1));
+            assert!(
+                matches!(err, P2pError::FrameTooLarge(n) if n == MAX_HANDSHAKE_FRAME_BYTES + 1)
+            );
         });
         let mut client = std::net::TcpStream::connect(addr).unwrap();
         let oversized_len = ((MAX_HANDSHAKE_FRAME_BYTES + 1) as u32).to_le_bytes();
@@ -95,12 +97,12 @@ mod tests {
 
     #[test]
     fn hub_broadcast_delivers_frame_over_loopback_tcp() {
-        use std::sync::Arc;
-        use std::time::Duration;
-        use jio_hashes::Hash;
         use crate::core::adaptor::P2pAdaptor;
         use crate::core::hub::Hub;
         use crate::core::router::MessageHandler;
+        use jio_hashes::Hash;
+        use std::sync::Arc;
+        use std::time::Duration;
 
         struct EchoPing;
         impl MessageHandler for EchoPing {
@@ -120,11 +122,15 @@ mod tests {
             .unwrap();
 
         let mut peer_a = std::net::TcpStream::connect(addr).unwrap();
-        peer_a.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        peer_a
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         perform_initiator_handshake(&mut peer_a, &local).unwrap();
 
         let mut peer_b = std::net::TcpStream::connect(addr).unwrap();
-        peer_b.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        peer_b
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         perform_initiator_handshake(&mut peer_b, &local).unwrap();
 
         // Wait until both peers are registered in Hub.

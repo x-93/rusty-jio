@@ -153,7 +153,10 @@ fn verified_quhash384_commitment<S: KeyValueStore>(engine: &ConsensusEngine<S>) 
         ConsensusEngine::<S>::verify_quhash384_snapshot(&digest, opening, &entries, max_events),
         "QuHash384 snapshot opening failed verification"
     );
-    assert_eq!(entries.into_iter().collect::<BTreeMap<_, _>>(), utxo_map(engine));
+    assert_eq!(
+        entries.into_iter().collect::<BTreeMap<_, _>>(),
+        utxo_map(engine)
+    );
     quhash384_commit32(&digest)
 }
 
@@ -293,9 +296,8 @@ fn side_chain_block_does_not_mutate_utxo_set_or_quhash() {
     // Cap virtual parents to 1 so a lighter parallel side-chain tip stays outside virtual mergeset.
     params.max_block_parents = 1;
     let scans = Arc::new(AtomicUsize::new(0));
-    let engine =
-        ConsensusEngine::new(params.clone(), ScanCountingStore::new(Arc::clone(&scans)))
-            .expect("engine");
+    let engine = ConsensusEngine::new(params.clone(), ScanCountingStore::new(Arc::clone(&scans)))
+        .expect("engine");
     let scratchpad = engine.epoch_scratchpad(engine.epoch_seed()).expect("pad");
     let (_sk, spk) = test_signer();
     let genesis_hdr = genesis_header(&params);
@@ -314,7 +316,11 @@ fn side_chain_block_does_not_mutate_utxo_set_or_quhash() {
     );
     scans.store(0, Ordering::Relaxed);
     let _a_hash = engine.submit_block(&a).expect("submit a");
-    assert_eq!(scans.load(Ordering::Relaxed), 0, "no prefix_scan during submit_block(a)");
+    assert_eq!(
+        scans.load(Ordering::Relaxed),
+        0,
+        "no prefix_scan during submit_block(a)"
+    );
 
     let cb_a2 = make_coinbase(2, subsidy, spk.clone(), b"block-a2");
     let a2 = mine_block(
@@ -326,7 +332,11 @@ fn side_chain_block_does_not_mutate_utxo_set_or_quhash() {
     );
     scans.store(0, Ordering::Relaxed);
     let a2_hash = engine.submit_block(&a2).expect("submit a2");
-    assert_eq!(scans.load(Ordering::Relaxed), 0, "no prefix_scan during submit_block(a2)");
+    assert_eq!(
+        scans.load(Ordering::Relaxed),
+        0,
+        "no prefix_scan during submit_block(a2)"
+    );
 
     let utxos_before = utxo_map(&engine);
     let vs_before = engine.get_virtual_state().expect("vs").expect("present");
@@ -345,14 +355,21 @@ fn side_chain_block_does_not_mutate_utxo_set_or_quhash() {
     );
     scans.store(0, Ordering::Relaxed);
     let _s_hash = engine.submit_block(&s).expect("submit side s");
-    assert_eq!(scans.load(Ordering::Relaxed), 0, "no prefix_scan during side-chain submit_block");
+    assert_eq!(
+        scans.load(Ordering::Relaxed),
+        0,
+        "no prefix_scan during side-chain submit_block"
+    );
     let _ = genesis;
 
     assert_eq!(utxo_map(&engine), utxos_before);
     assert!(!engine.utxo_set().has_utxo(&side_op));
     let vs_after = engine.get_virtual_state().expect("vs").expect("present");
     assert_eq!(vs_after.utxo_commitment, vs_before.utxo_commitment);
-    assert_eq!(verified_quhash384_commitment(&engine), vs_before.utxo_commitment);
+    assert_eq!(
+        verified_quhash384_commitment(&engine),
+        vs_before.utxo_commitment
+    );
     assert_eq!(engine.get_sink().expect("sink"), a2_hash);
 }
 
@@ -467,9 +484,8 @@ fn reorg_rolls_back_old_branch_and_applies_heavier_branch_with_matching_quhash()
     params.max_block_parents = 1;
     let (sk, spk) = test_signer();
     let scans = Arc::new(AtomicUsize::new(0));
-    let engine =
-        ConsensusEngine::new(params.clone(), ScanCountingStore::new(Arc::clone(&scans)))
-            .expect("engine");
+    let engine = ConsensusEngine::new(params.clone(), ScanCountingStore::new(Arc::clone(&scans)))
+        .expect("engine");
     let scratchpad = engine.epoch_scratchpad(engine.epoch_seed()).expect("pad");
     let genesis_hdr = genesis_header(&params);
     let base_ts = params.genesis.timestamp + 1_000;
@@ -525,12 +541,7 @@ fn reorg_rolls_back_old_branch_and_applies_heavier_branch_with_matching_quhash()
         1,
     );
     let out_s = TransactionOutpoint::new(spend_s.id(), 0);
-    let out_s_entry = UtxoEntry::new(
-        subsidy - SOMPI_PER_JIO,
-        spk.clone(),
-        branch_daa,
-        false,
-    );
+    let out_s_entry = UtxoEntry::new(subsidy - SOMPI_PER_JIO, spk.clone(), branch_daa, false);
     let block_s = mine_block(
         Arc::clone(&scratchpad),
         &seed_block.header,
@@ -567,7 +578,11 @@ fn reorg_rolls_back_old_branch_and_applies_heavier_branch_with_matching_quhash()
     );
     scans.store(0, Ordering::Relaxed);
     let hash_s2 = engine.submit_block(&block_s2).expect("submit s2");
-    assert_eq!(scans.load(Ordering::Relaxed), 0, "no prefix_scan during reorg submit_block(s2)");
+    assert_eq!(
+        scans.load(Ordering::Relaxed),
+        0,
+        "no prefix_scan during reorg submit_block(s2)"
+    );
 
     // Reorg complete: S2 is sink, A-only UTXOs are rolled back, S2 UTXOs are live, QuHash384 matches.
     assert_eq!(engine.get_sink().expect("sink"), hash_s2);
@@ -587,7 +602,9 @@ fn reorg_rolls_back_old_branch_and_applies_heavier_branch_with_matching_quhash()
 
     // Building the winning branch directly from genesis must yield the exact same QuHash384 digest and opening.
     let direct_engine = ConsensusEngine::new(params, MemoryStore::new()).expect("direct engine");
-    direct_engine.submit_block(&seed_block).expect("direct seed");
+    direct_engine
+        .submit_block(&seed_block)
+        .expect("direct seed");
     direct_engine.submit_block(&block_s).expect("direct s");
     direct_engine.submit_block(&block_s2).expect("direct s2");
     let direct_vs = direct_engine
@@ -596,7 +613,9 @@ fn reorg_rolls_back_old_branch_and_applies_heavier_branch_with_matching_quhash()
         .expect("direct vs present");
     assert_eq!(vs.utxo_commitment, direct_vs.utxo_commitment);
     let (reorg_d, reorg_o, _) = engine.export_quhash384_snapshot().expect("reorg snap");
-    let (direct_d, direct_o, _) = direct_engine.export_quhash384_snapshot().expect("direct snap");
+    let (direct_d, direct_o, _) = direct_engine
+        .export_quhash384_snapshot()
+        .expect("direct snap");
     assert_eq!(reorg_d, direct_d);
     assert_eq!(reorg_o, direct_o);
 }
@@ -730,10 +749,7 @@ fn lock_time_tx_arrival_order_determinism_under_competing_pmt_branches() {
         &a2.header,
         base_ts + 3_000,
         seed_daa + 3,
-        vec![
-            make_coinbase(4, subsidy, spk, b"low-a3"),
-            spend_locked,
-        ],
+        vec![make_coinbase(4, subsidy, spk, b"low-a3"), spend_locked],
     );
 
     // Node 1 sees low-PMT Branch A (including a_child) BEFORE high-PMT Branch B.
@@ -756,7 +772,10 @@ fn lock_time_tx_arrival_order_determinism_under_competing_pmt_branches() {
         .acceptance_data(&a_child.header.hash)
         .expect("acc2")
         .expect("acc2 present");
-    assert_eq!(acc1, acc2, "a_child acceptance data must not depend on arrival order");
+    assert_eq!(
+        acc1, acc2,
+        "a_child acceptance data must not depend on arrival order"
+    );
     let accepted_in_a_child: Vec<_> = acc1
         .mergeset_blocks
         .iter()
@@ -918,13 +937,21 @@ fn quhash384_canonical_encoding_and_paper_ordering() {
     let e_c = UtxoEntry::new(30, ScriptPublicKey::new(0, vec![3]), 1, false);
 
     let mut q_via_diff = QuHash384::new();
-    q_via_diff.insert_digest(hash_element(&encode_utxo_for_quhash384(&op_a, &e_a))).unwrap();
-    q_via_diff.insert_digest(hash_element(&encode_utxo_for_quhash384(&op_b, &e_b))).unwrap();
+    q_via_diff
+        .insert_digest(hash_element(&encode_utxo_for_quhash384(&op_a, &e_a)))
+        .unwrap();
+    q_via_diff
+        .insert_digest(hash_element(&encode_utxo_for_quhash384(&op_b, &e_b)))
+        .unwrap();
 
     let mut q_manual = q_via_diff.clone();
     // Manual Paper §6.1 order: remove op_a (op_b cancels out!), then add op_c.
-    q_manual.remove_digest(&hash_element(&encode_utxo_for_quhash384(&op_a, &e_a))).unwrap();
-    q_manual.insert_digest(hash_element(&encode_utxo_for_quhash384(&op_c, &e_c))).unwrap();
+    q_manual
+        .remove_digest(&hash_element(&encode_utxo_for_quhash384(&op_a, &e_a)))
+        .unwrap();
+    q_manual
+        .insert_digest(hash_element(&encode_utxo_for_quhash384(&op_c, &e_c)))
+        .unwrap();
 
     let mut diff = UtxoDiff::default();
     diff.remove.insert(op_b, e_b.clone());

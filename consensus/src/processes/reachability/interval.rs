@@ -43,10 +43,7 @@ impl Interval {
 
     /// Returns `true` if `self` and `other` share at least one integer point.
     pub const fn overlaps(self, other: Self) -> bool {
-        !self.is_empty()
-            && !other.is_empty()
-            && self.start <= other.end
-            && other.start <= self.end
+        !self.is_empty() && !other.is_empty() && self.start <= other.end && other.start <= self.end
     }
 
     /// Splits the remaining slack of `self` cleanly to allocate a sub-interval of `child_size`.

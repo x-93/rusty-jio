@@ -91,7 +91,10 @@ impl fmt::Display for CoinbaseError {
             ),
             Self::NotCoinbase => f.write_str("transaction is not a coinbase transaction"),
             Self::UnexpectedBlueScore { got, expected } => {
-                write!(f, "coinbase blue score {got} does not match expected {expected}")
+                write!(
+                    f,
+                    "coinbase blue score {got} does not match expected {expected}"
+                )
             }
             Self::RewardOverflow => f.write_str("coinbase reward calculation overflowed u64"),
             Self::RewardAboveMax { got, max } => {

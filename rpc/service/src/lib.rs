@@ -233,7 +233,10 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
                 blue_score,
                 pruning_point: params.genesis.hash,
                 utxo_commitment: vs.utxo_commitment,
-                base_subsidy: self.consensus_manager.engine().calc_block_subsidy(daa_score),
+                base_subsidy: self
+                    .consensus_manager
+                    .engine()
+                    .calc_block_subsidy(daa_score),
                 coinbase_data,
                 max_block_mass: params.max_block_mass,
             },
@@ -374,7 +377,11 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
                 .get_virtual_state()
                 .map_err(|e| RpcError::Consensus(e.to_string()))?;
             let daa = vs.map(|v| v.daa_score).unwrap_or(0);
-            daa.saturating_mul(self.consensus_manager.params().pre_deflationary_phase_base_subsidy)
+            daa.saturating_mul(
+                self.consensus_manager
+                    .params()
+                    .pre_deflationary_phase_base_subsidy,
+            )
         };
         Ok(GetCoinSupplyResponse {
             circulating_sompi,
@@ -529,6 +536,9 @@ mod tests {
         let dag = svc.get_block_dag_info().unwrap();
         assert_eq!(dag.tip_hashes, vec![genesis]);
         assert!(svc.get_coin_supply().unwrap().max_sompi > 0);
-        assert_eq!(svc.get_fee_estimate().unwrap().estimate.low_buckets[0].feerate, 1);
+        assert_eq!(
+            svc.get_fee_estimate().unwrap().estimate.low_buckets[0].feerate,
+            1
+        );
     }
 }

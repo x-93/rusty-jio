@@ -146,7 +146,8 @@ mod tests {
         let op1 = TransactionOutpoint::new(Hash::from_u64_word(1), 0);
         let op2 = TransactionOutpoint::new(Hash::from_u64_word(2), 0);
         let op3 = TransactionOutpoint::new(Hash::from_u64_word(3), 1);
-        let entry = |amount| UtxoEntry::new(amount, ScriptPublicKey::new(0, vec![1, 2, 3]), 10, false);
+        let entry =
+            |amount| UtxoEntry::new(amount, ScriptPublicKey::new(0, vec![1, 2, 3]), 10, false);
 
         utxos.put(&op1, &entry(100)).unwrap();
         assert_eq!(backing.put_calls.load(Ordering::Relaxed), 1);

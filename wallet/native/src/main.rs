@@ -107,8 +107,10 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let account_index = parse_u32_flag(&args, "--account", meta.account_index).unwrap_or(meta.account_index);
-        let address_index = parse_u32_flag(&args, "--index", meta.address_index).unwrap_or(meta.address_index);
+        let account_index =
+            parse_u32_flag(&args, "--account", meta.account_index).unwrap_or(meta.account_index);
+        let address_index =
+            parse_u32_flag(&args, "--index", meta.address_index).unwrap_or(meta.address_index);
         let prefix = if meta.network == "mainnet" {
             Prefix::Mainnet
         } else {
@@ -180,12 +182,8 @@ fn main() {
         };
 
         let seed = Seed::from_entropy(&entropy, "").expect("valid 32-byte seed");
-        let acct = WalletAccount::from_master_seed(
-            seed.as_bytes(),
-            account_index,
-            address_index,
-            prefix,
-        );
+        let acct =
+            WalletAccount::from_master_seed(seed.as_bytes(), account_index, address_index, prefix);
         let address = acct.address().encode();
         let entropy_hex = faster_hex::hex_string(&entropy);
         let phrase = encode_recovery_phrase(&entropy);

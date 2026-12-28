@@ -12,7 +12,10 @@ pub struct UtxoIndexUpdateContainer {
 impl UtxoIndexUpdateContainer {
     pub fn record_tx(&mut self, spk: ScriptPublicKey, entry: IndexedTxHistoryEntry) {
         let list = self.tx_history.entry(spk).or_default();
-        if !list.iter().any(|e| e.transaction_id == entry.transaction_id) {
+        if !list
+            .iter()
+            .any(|e| e.transaction_id == entry.transaction_id)
+        {
             list.push(entry);
         }
     }

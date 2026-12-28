@@ -10,9 +10,7 @@ use crate::common::{
     DEFAULT_HANDSHAKE_TIMEOUT_SECS, DEFAULT_IO_TIMEOUT_SECS, P2pError, ProtocolVersion,
 };
 use crate::core::hub::{Hub, HubFrame};
-use crate::core::peer::{
-    PENALTY_MALFORMED_FRAME, PENALTY_MESSAGE_BOUNDS, Peer, PeerScorer,
-};
+use crate::core::peer::{PENALTY_MALFORMED_FRAME, PENALTY_MESSAGE_BOUNDS, Peer, PeerScorer};
 use crate::core::router::MessageHandler;
 use crate::core::{VersionMessage, read_frame, write_frame};
 use crate::handshake::{perform_initiator_handshake, perform_responder_handshake};
@@ -171,10 +169,12 @@ impl ConnectionHandler {
     fn record_wire_error(&self, peer_addr: SocketAddr, err: &P2pError) {
         match err {
             P2pError::FrameTooLarge(_) | P2pError::Serialization(_) => {
-                self.scorer.record_penalty(peer_addr, PENALTY_MALFORMED_FRAME);
+                self.scorer
+                    .record_penalty(peer_addr, PENALTY_MALFORMED_FRAME);
             }
             P2pError::MessageBoundExceeded { .. } => {
-                self.scorer.record_penalty(peer_addr, PENALTY_MESSAGE_BOUNDS);
+                self.scorer
+                    .record_penalty(peer_addr, PENALTY_MESSAGE_BOUNDS);
             }
             _ => {}
         }
@@ -197,9 +197,10 @@ fn spawn_writer_thread(
     thread::spawn(move || {
         while let Ok(frame) = rx.recv() {
             let write_res = match frame {
-                HubFrame::Encoded(bytes) => {
-                    stream.write_all(&bytes).and_then(|()| stream.flush()).map_err(P2pError::Io)
-                }
+                HubFrame::Encoded(bytes) => stream
+                    .write_all(&bytes)
+                    .and_then(|()| stream.flush())
+                    .map_err(P2pError::Io),
                 HubFrame::Message(msg) => write_frame(&mut stream, &msg),
             };
             if write_res.is_err() {

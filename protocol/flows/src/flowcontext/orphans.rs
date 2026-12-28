@@ -101,12 +101,7 @@ impl OrphanBlockPool {
                 let oldest_for_peer = self
                     .order
                     .iter()
-                    .find(|h| {
-                        self.blocks
-                            .get(*h)
-                            .and_then(|e| e.peer)
-                            == Some(peer_addr)
-                    })
+                    .find(|h| self.blocks.get(*h).and_then(|e| e.peer) == Some(peer_addr))
                     .copied();
                 if let Some(evicted) = oldest_for_peer {
                     let _ = self.remove_entry(&evicted);

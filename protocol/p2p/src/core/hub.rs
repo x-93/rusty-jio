@@ -58,8 +58,7 @@ impl Hub {
     ) -> Result<(Sender<P2pMessage>, Receiver<P2pMessage>), P2pError> {
         let (tx, rx) = bounded(self.channel_capacity);
         let mut peers = self.peers.write().map_err(|_| P2pError::LockPoisoned)?;
-        if let Some((_, prev_sink)) =
-            peers.insert(peer.addr, (peer, PeerSink::Legacy(tx.clone())))
+        if let Some((_, prev_sink)) = peers.insert(peer.addr, (peer, PeerSink::Legacy(tx.clone())))
         {
             prev_sink.close();
         }
@@ -73,8 +72,7 @@ impl Hub {
     ) -> Result<(Sender<HubFrame>, Receiver<HubFrame>), P2pError> {
         let (tx, rx) = bounded(self.channel_capacity);
         let mut peers = self.peers.write().map_err(|_| P2pError::LockPoisoned)?;
-        if let Some((_, prev_sink)) =
-            peers.insert(peer.addr, (peer, PeerSink::Frames(tx.clone())))
+        if let Some((_, prev_sink)) = peers.insert(peer.addr, (peer, PeerSink::Frames(tx.clone())))
         {
             prev_sink.close();
         }
@@ -120,9 +118,9 @@ impl Hub {
                 continue;
             }
             let ok = match sink {
-                PeerSink::Frames(tx) => tx
-                    .try_send(HubFrame::Encoded(Arc::clone(&encoded)))
-                    .is_ok(),
+                PeerSink::Frames(tx) => {
+                    tx.try_send(HubFrame::Encoded(Arc::clone(&encoded))).is_ok()
+                }
                 PeerSink::Legacy(tx) => tx.try_send(msg.clone()).is_ok(),
             };
             if ok {

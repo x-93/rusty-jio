@@ -81,7 +81,9 @@ macro_rules! with_sim_helpers {
                     }
                     Err(err) => {
                         let msg = err.to_string().to_ascii_lowercase();
-                        if msg.contains("old") || msg.contains("timestamp") || msg.contains("median")
+                        if msg.contains("old")
+                            || msg.contains("timestamp")
+                            || msg.contains("median")
                         {
                             std::thread::sleep(Duration::from_millis(1));
                             continue;
@@ -229,7 +231,9 @@ macro_rules! with_sim_helpers {
                     }
                     Err(err) => {
                         let msg = err.to_string().to_ascii_lowercase();
-                        if msg.contains("old") || msg.contains("timestamp") || msg.contains("median")
+                        if msg.contains("old")
+                            || msg.contains("timestamp")
+                            || msg.contains("median")
                         {
                             std::thread::sleep(Duration::from_millis(1));
                             continue;
@@ -339,7 +343,14 @@ macro_rules! boot_simnet_nodes {
 #[test]
 fn three_node_converges_under_reordered_delivery_and_partition_heal() {
     let nodes = boot_simnet_nodes!(3);
-    with_sim_helpers!(nodes, genesis, mine_one, snapshot_node, assert_nodes_converged, deliver);
+    with_sim_helpers!(
+        nodes,
+        genesis,
+        mine_one,
+        snapshot_node,
+        assert_nodes_converged,
+        deliver
+    );
     let addrs: Vec<String> = (0..3).map(miner_addr).collect();
 
     // Partition phase: each node mines its own isolated branch.
@@ -383,12 +394,14 @@ fn three_node_converges_under_reordered_delivery_and_partition_heal() {
         retries0 > 0,
         "reversed delivery must exercise MissingParent orphan retries"
     );
-    eprintln!(
-        "[SIM-001 partition_heal] retries per node = [{retries0}, {retries1}, {retries2}]"
-    );
+    eprintln!("[SIM-001 partition_heal] retries per node = [{retries0}, {retries1}, {retries2}]");
 
     let healed = assert_nodes_converged(&nodes, genesis);
-    assert_eq!(healed.tips.len(), 3, "all three branch tips should be visible");
+    assert_eq!(
+        healed.tips.len(),
+        3,
+        "all three branch tips should be visible"
+    );
 
     // Mine a merging block on node 0 referencing the converged tips and propagate.
     let (_merge_hash, merge_block) = mine_one(&nodes[0], &addrs[0]);
@@ -405,7 +418,13 @@ fn four_node_high_bps_burst_convergence_and_metrics() {
     const TOTAL_BLOCKS: usize = 48;
 
     let nodes = boot_simnet_nodes!(NODE_COUNT);
-    with_sim_helpers!(nodes, genesis, mine_one, _snapshot_node, assert_nodes_converged);
+    with_sim_helpers!(
+        nodes,
+        genesis,
+        mine_one,
+        _snapshot_node,
+        assert_nodes_converged
+    );
     let addrs: Vec<String> = (0..NODE_COUNT).map(miner_addr).collect();
 
     let mut rng = SimRng::new(0x4b95_b057);
@@ -567,7 +586,14 @@ fn four_node_high_bps_burst_convergence_and_metrics() {
 #[test]
 fn invalid_pow_block_does_not_poison_honest_convergence() {
     let nodes = boot_simnet_nodes!(3);
-    with_sim_helpers!(nodes, genesis, mine_one, _snapshot_node, assert_nodes_converged, deliver);
+    with_sim_helpers!(
+        nodes,
+        genesis,
+        mine_one,
+        _snapshot_node,
+        assert_nodes_converged,
+        deliver
+    );
     let addrs: Vec<String> = (0..3).map(miner_addr).collect();
 
     // Mine a valid anchor block on node 0.

@@ -3,7 +3,9 @@ use jio_consensus_core::block::Block;
 use jio_hashes::Hash;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize, BorshSerialize, BorshDeserialize,
+)]
 pub struct RpcBlockVerboseData {
     pub selected_parent_hash: Hash,
     pub children_hashes: Vec<Hash>,

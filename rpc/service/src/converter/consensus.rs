@@ -1,6 +1,6 @@
+use jio_consensus_core::Hash;
 use jio_consensusmanager::ConsensusManager;
 use jio_database::KeyValueStore;
-use jio_consensus_core::Hash;
 use jio_rpc_core::convert::block::build_verbose_data;
 use jio_rpc_core::model::RpcBlockVerboseData;
 

@@ -437,7 +437,10 @@ impl<'a, S: KeyValueStore> ReachabilityTree<'a, S> {
         let Some(current_rr) = self.store.get_reindex_root()? else {
             return self.store.set_reindex_root(tip);
         };
-        let rr_data = self.store.get_data(current_rr)?.ok_or(DbError::KeyNotFound)?;
+        let rr_data = self
+            .store
+            .get_data(current_rr)?
+            .ok_or(DbError::KeyNotFound)?;
         let tip_data = self.store.get_data(tip)?.ok_or(DbError::KeyNotFound)?;
 
         if !rr_data.interval.contains(tip_data.interval) {

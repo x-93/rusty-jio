@@ -654,7 +654,11 @@ mod tests {
         );
 
         // Cycle / length mismatch rejected.
-        let wrong_len_root = root(&opening.head_hash, (opening.events.len() + 1) as u64, &q.tail_hash());
+        let wrong_len_root = root(
+            &opening.head_hash,
+            (opening.events.len() + 1) as u64,
+            &q.tail_hash(),
+        );
         assert_eq!(
             QuHash384::verify(&wrong_len_root, opening),
             Err(QuHash384Error::CommitmentMismatch)

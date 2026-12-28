@@ -150,7 +150,11 @@ fn bench_consensus_production(c: &mut Criterion) {
     child_hdr.finalize();
 
     c.bench_function("consensus/validate_header_full", |b| {
-        b.iter(|| engine.validate_header(black_box(&child_hdr)).expect("valid header"))
+        b.iter(|| {
+            engine
+                .validate_header(black_box(&child_hdr))
+                .expect("valid header")
+        })
     });
 }
 

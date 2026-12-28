@@ -49,7 +49,10 @@ impl Ord for SortableBlock {
 impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V: HeaderStoreReader>
     GhostdagManager<T, S, U, V>
 {
-    pub fn sort_blocks(&self, blocks: impl IntoIterator<Item = Hash>) -> Result<Vec<Hash>, DbError> {
+    pub fn sort_blocks(
+        &self,
+        blocks: impl IntoIterator<Item = Hash>,
+    ) -> Result<Vec<Hash>, DbError> {
         let mut sortable: Vec<SortableBlock> = Vec::new();
         for hash in blocks {
             let blue_work = self.ghostdag_store.get_blue_work(hash)?;

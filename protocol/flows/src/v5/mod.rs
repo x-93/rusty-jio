@@ -105,9 +105,7 @@ pub fn consensus_error_penalty(err: &ConsensusError) -> (u32, &'static str) {
             | ConsensusCoreError::Utxo(_) => {
                 (PENALTY_INVALID_TX, "invalid transaction or UTXO rule")
             }
-            ConsensusCoreError::QuHash(_) => {
-                (PENALTY_INVALID_QUHASH, "invalid QuHash commitment")
-            }
+            ConsensusCoreError::QuHash(_) => (PENALTY_INVALID_QUHASH, "invalid QuHash commitment"),
             ConsensusCoreError::Config(_)
             | ConsensusCoreError::Sync(_)
             | ConsensusCoreError::Traversal(_)
@@ -479,11 +477,9 @@ impl<S: KeyValueStore> Flow for V5FlowRouter<S> {
                         )])
                     }
                     CompactReconstruction::Invalid(reason) => {
-                        let outcome = self.ctx.penalize_peer(
-                            self.peer_addr,
-                            PENALTY_INVALID_HEADER,
-                            reason,
-                        );
+                        let outcome =
+                            self.ctx
+                                .penalize_peer(self.peer_addr, PENALTY_INVALID_HEADER, reason);
                         if outcome.should_ban {
                             return Err(P2pError::PeerMisbehaving {
                                 addr: self.peer_addr,
@@ -567,11 +563,7 @@ impl<S: KeyValueStore> Flow for V5FlowRouter<S> {
                 }
                 // Validate against current UTXO set and virtual state before mempool
                 // insertion or relay; use actual computed (mass, fee) (SEC-004 P1 #1).
-                let (mass, fee) = match self
-                    .ctx
-                    .consensus_manager
-                    .engine()
-                    .validate_mempool_tx(&tx)
+                let (mass, fee) = match self.ctx.consensus_manager.engine().validate_mempool_tx(&tx)
                 {
                     Ok(mf) => mf,
                     Err(err) => {

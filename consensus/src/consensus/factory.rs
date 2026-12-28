@@ -12,9 +12,7 @@ use crate::errors::ConsensusError;
 pub struct ConsensusFactory;
 
 impl ConsensusFactory {
-    pub fn new_in_memory(
-        params: Params,
-    ) -> Result<ConsensusEngine<MemoryStore>, ConsensusError> {
+    pub fn new_in_memory(params: Params) -> Result<ConsensusEngine<MemoryStore>, ConsensusError> {
         ConsensusEngine::new(params, MemoryStore::default())
     }
 

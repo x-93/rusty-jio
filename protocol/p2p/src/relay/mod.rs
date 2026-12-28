@@ -213,10 +213,10 @@ mod tests {
 
     use super::*;
     use crate::protocol::messages::{
-        COMPACT_HEADER_MAGIC, COMPACT_HEADER_VERSION, FLAG_COMPACT_BLUE_WORK,
-        FLAG_OMIT_BITS, FLAG_OMIT_PRUNING_POINT, FLAG_OMIT_VERSION, FLAG_SHORT_PARENTS,
-        FLAG_TIMESTAMP_DELTA, HEADER_FRAME_PREFIX_BYTES, MAX_COMPACT_HEADER_FRAME_BYTES,
-        MAX_COMPACT_HEADERS_PER_BATCH, MAX_COMPACT_PARENTS, ParentRef,
+        COMPACT_HEADER_MAGIC, COMPACT_HEADER_VERSION, FLAG_COMPACT_BLUE_WORK, FLAG_OMIT_BITS,
+        FLAG_OMIT_PRUNING_POINT, FLAG_OMIT_VERSION, FLAG_SHORT_PARENTS, FLAG_TIMESTAMP_DELTA,
+        HEADER_FRAME_PREFIX_BYTES, MAX_COMPACT_HEADER_FRAME_BYTES, MAX_COMPACT_HEADERS_PER_BATCH,
+        MAX_COMPACT_PARENTS, ParentRef,
     };
 
     fn make_header(id: u64, parents_by_level: Vec<Vec<Hash>>, timestamp: u64, bits: u32) -> Header {
@@ -248,7 +248,10 @@ mod tests {
         let c1 = CompactHeader::from_header(&h1, Some(ref_pp), false, false, true).unwrap();
         let stats1 = measure_bandwidth_reduction(&h1, &c1, base_ts, ref_bits).unwrap();
         assert!(stats1.compact_header_bytes < stats1.full_header_bytes);
-        assert!(stats1.reduction_bps >= 5_500, "expected >=55% reduction, got {stats1:?}");
+        assert!(
+            stats1.reduction_bps >= 5_500,
+            "expected >=55% reduction, got {stats1:?}"
+        );
 
         // 16-direct-parent header (16/32 BPS worst case)
         let parents16: Vec<Hash> = (10..26).map(Hash::from_u64_word).collect();
@@ -256,7 +259,10 @@ mod tests {
         let c16 = CompactHeader::from_header(&h16, Some(ref_pp), false, false, true).unwrap();
         let stats16 = measure_bandwidth_reduction(&h16, &c16, base_ts, ref_bits).unwrap();
         assert!(stats16.compact_header_bytes < stats16.full_header_bytes);
-        assert!(stats16.reduction_bps >= 6_500, "expected >=65% reduction, got {stats16:?}");
+        assert!(
+            stats16.reduction_bps >= 6_500,
+            "expected >=65% reduction, got {stats16:?}"
+        );
 
         // 16 direct + 3 superblock levels (24 total hashes)
         let h_multi = make_header(
@@ -272,7 +278,8 @@ mod tests {
         );
         let c_multi =
             CompactHeader::from_header(&h_multi, Some(ref_pp), false, false, true).unwrap();
-        let stats_multi = measure_bandwidth_reduction(&h_multi, &c_multi, base_ts, ref_bits).unwrap();
+        let stats_multi =
+            measure_bandwidth_reduction(&h_multi, &c_multi, base_ts, ref_bits).unwrap();
         assert!(
             stats_multi.reduction_bps >= 7_500,
             "expected >=75% reduction vs multi-level header, got {stats_multi:?}"
@@ -464,9 +471,15 @@ mod tests {
 
         // Valid single header frame, then mutate to test truncation, trailing bytes,
         // bad blue_work len, invalid parent count, and timestamp underflow.
-        let h = make_header(5, vec![vec![Hash::from_u64_word(1)]], base_ts + 10, ref_bits);
-        let c = CompactHeader::from_header(&h, Some(Hash::from_u64_word(0x5000)), false, false, true)
-            .unwrap();
+        let h = make_header(
+            5,
+            vec![vec![Hash::from_u64_word(1)]],
+            base_ts + 10,
+            ref_bits,
+        );
+        let c =
+            CompactHeader::from_header(&h, Some(Hash::from_u64_word(0x5000)), false, false, true)
+                .unwrap();
         let valid = CompactHeaderBatch {
             base_timestamp_ms: base_ts,
             ref_bits,
@@ -544,14 +557,38 @@ mod tests {
         // Inbound queue hard bound enforces BufferFull.
         let mut tiny_relay = CompactHeaderRelay::new(16, 1);
         tiny_relay.remember_header(Hash::from_u64_word(1));
-        let h_a = make_header(10, vec![vec![Hash::from_u64_word(1)]], base_ts + 1, ref_bits);
-        let h_b = make_header(11, vec![vec![Hash::from_u64_word(1)]], base_ts + 2, ref_bits);
+        let h_a = make_header(
+            10,
+            vec![vec![Hash::from_u64_word(1)]],
+            base_ts + 1,
+            ref_bits,
+        );
+        let h_b = make_header(
+            11,
+            vec![vec![Hash::from_u64_word(1)]],
+            base_ts + 2,
+            ref_bits,
+        );
         let two_batch = CompactHeaderBatch {
             base_timestamp_ms: base_ts,
             ref_bits,
             headers: vec![
-                CompactHeader::from_header(&h_a, Some(Hash::from_u64_word(0x5000)), false, false, true).unwrap(),
-                CompactHeader::from_header(&h_b, Some(Hash::from_u64_word(0x5000)), false, false, true).unwrap(),
+                CompactHeader::from_header(
+                    &h_a,
+                    Some(Hash::from_u64_word(0x5000)),
+                    false,
+                    false,
+                    true,
+                )
+                .unwrap(),
+                CompactHeader::from_header(
+                    &h_b,
+                    Some(Hash::from_u64_word(0x5000)),
+                    false,
+                    false,
+                    true,
+                )
+                .unwrap(),
             ],
         }
         .encode()

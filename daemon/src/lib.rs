@@ -370,10 +370,9 @@ impl<S: KeyValueStore + 'static> JiopadNode<S> {
                             .front()
                             .and_then(|h| h.direct_parents().first().copied());
                         let connected = match oldest_parent {
-                            Some(parent) => self
-                                .consensus_manager
-                                .has_block(&parent)
-                                .unwrap_or(false),
+                            Some(parent) => {
+                                self.consensus_manager.has_block(&parent).unwrap_or(false)
+                            }
                             None => true,
                         };
                         if connected {

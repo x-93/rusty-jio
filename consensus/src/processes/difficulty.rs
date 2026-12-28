@@ -38,7 +38,10 @@ trait DifficultyManagerExtension {
         Ok(sp_daa_score.saturating_add(delta))
     }
 
-    fn get_difficulty_blocks(&self, window: &BlockWindowHeap) -> Result<Vec<DifficultyBlock>, DbError> {
+    fn get_difficulty_blocks(
+        &self,
+        window: &BlockWindowHeap,
+    ) -> Result<Vec<DifficultyBlock>, DbError> {
         let mut out = Vec::with_capacity(window.len());
         for item in window {
             let data = self.headers_store().get_compact_header_data(item.0.hash)?;
@@ -153,10 +156,7 @@ impl<T: HeaderStoreReader> FullDifficultyManager<T> {
             hash: Default::default(),
             blue_work: BlueWorkType::MAX,
         };
-        let window_lowest_block = window
-            .peek()
-            .map(|x| &x.0)
-            .unwrap_or(&default_lowest_block);
+        let window_lowest_block = window.peek().map(|x| &x.0).unwrap_or(&default_lowest_block);
         let mergeset_non_daa: BlockHashSet = ghostdag_data
             .ascending_mergeset_without_selected_parent(store)
             .chain(once_with(|| {
@@ -211,10 +211,15 @@ impl<T: HeaderStoreReader> FullDifficultyManager<T> {
             .sum();
         let average_target = targets_sum / difficulty_blocks_len;
         let new_target = average_target * max(max_ts.saturating_sub(min_ts), 1)
-            / self.target_time_per_block.saturating_mul(difficulty_blocks_len).max(1);
-        Ok(Uint256::try_from(new_target.min(self.max_difficulty_target))
-            .map_err(|_| DifficultyError::OutOfRange)?
-            .compact_target_bits())
+            / self
+                .target_time_per_block
+                .saturating_mul(difficulty_blocks_len)
+                .max(1);
+        Ok(
+            Uint256::try_from(new_target.min(self.max_difficulty_target))
+                .map_err(|_| DifficultyError::OutOfRange)?
+                .compact_target_bits(),
+        )
     }
 
     pub fn estimate_network_hashes_per_second(
@@ -350,9 +355,11 @@ impl<T: HeaderStoreReader> SampledDifficultyManager<T> {
             .saturating_mul(difficulty_blocks_len)
             .max(1);
         let new_target = average_target * measured_duration / expected_duration;
-        Ok(Uint256::try_from(new_target.min(self.max_difficulty_target))
-            .map_err(|_| DifficultyError::OutOfRange)?
-            .compact_target_bits())
+        Ok(
+            Uint256::try_from(new_target.min(self.max_difficulty_target))
+                .map_err(|_| DifficultyError::OutOfRange)?
+                .compact_target_bits(),
+        )
     }
 
     pub fn estimate_network_hashes_per_second(
@@ -553,7 +560,10 @@ mod tests {
                 1, // below MIN_DIFFICULTY_WINDOW_LEN
                 1000,
             ),
-            Err(DifficultyError::UnderMinWindowSizeAllowed(1, MIN_DIFFICULTY_WINDOW_LEN))
+            Err(DifficultyError::UnderMinWindowSizeAllowed(
+                1,
+                MIN_DIFFICULTY_WINDOW_LEN
+            ))
         ));
         assert!(matches!(
             SampledDifficultyManager::new(
@@ -565,7 +575,10 @@ mod tests {
                 4,
                 1000,
             ),
-            Err(DifficultyError::UnderMinWindowSizeAllowed(15, MIN_DIFFICULTY_WINDOW_LEN))
+            Err(DifficultyError::UnderMinWindowSizeAllowed(
+                15,
+                MIN_DIFFICULTY_WINDOW_LEN
+            ))
         ));
     }
 
@@ -584,24 +597,41 @@ mod tests {
             Err(DifficultyError::OutOfRange)
         );
         assert_eq!(
-            calc_next_difficulty_bits(&[100, 200], &[Uint256::ZERO, Uint256::ZERO], 1_000, max_target),
+            calc_next_difficulty_bits(
+                &[100, 200],
+                &[Uint256::ZERO, Uint256::ZERO],
+                1_000,
+                max_target
+            ),
             Err(DifficultyError::OutOfRange)
         );
         assert_eq!(
-            calc_next_difficulty_bits_sampled(&[100, 200], &[base_target, base_target], 1_000, 0, max_target),
+            calc_next_difficulty_bits_sampled(
+                &[100, 200],
+                &[base_target, base_target],
+                1_000,
+                0,
+                max_target
+            ),
             Err(DifficultyError::OutOfRange)
         );
 
         // Extreme fast timestamps clamp downward to at most 4x harder (target / 4), never 0.
-        let fast_bits = calc_next_difficulty_bits(&[1_000, 1_001, 1_002], &[base_target; 3], 1_000, max_target)
-            .expect("fast clamp");
+        let fast_bits =
+            calc_next_difficulty_bits(&[1_000, 1_001, 1_002], &[base_target; 3], 1_000, max_target)
+                .expect("fast clamp");
         let fast_target = Uint256::from_compact_target_bits(fast_bits);
         assert!(!fast_target.is_zero());
         assert!(fast_target <= base_target);
 
         // Extreme slow timestamps clamp upward to at most 4x easier (and <= max_target).
-        let slow_bits = calc_next_difficulty_bits(&[0, 100_000_000, 200_000_000], &[base_target; 3], 1_000, max_target)
-            .expect("slow clamp");
+        let slow_bits = calc_next_difficulty_bits(
+            &[0, 100_000_000, 200_000_000],
+            &[base_target; 3],
+            1_000,
+            max_target,
+        )
+        .expect("slow clamp");
         let slow_target = Uint256::from_compact_target_bits(slow_bits);
         assert!(slow_target >= base_target);
         assert!(slow_target <= max_target);
@@ -610,12 +640,9 @@ mod tests {
         let ts = [1_000, 5_000, 9_000];
         let outlier_target = Uint256::from_u64(1);
         let targets = [outlier_target, base_target, base_target];
-        let sampled_bits = calc_next_difficulty_bits_sampled(&ts, &targets, 100, 40, max_target)
-            .expect("sampled");
+        let sampled_bits =
+            calc_next_difficulty_bits_sampled(&ts, &targets, 100, 40, max_target).expect("sampled");
         // expected_ms = 100 * 40 * 2 = 8_000 == measured_ms (9_000 - 1_000), and outlier at min_idx dropped!
-        assert_eq!(
-            Uint256::from_compact_target_bits(sampled_bits),
-            base_target
-        );
+        assert_eq!(Uint256::from_compact_target_bits(sampled_bits), base_target);
     }
 }

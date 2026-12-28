@@ -123,12 +123,7 @@ mod tests {
         let observer_rx = hub
             .register_peer(Peer::new(observer, ProtocolVersion::V6, "obs", false, 1))
             .unwrap();
-        let ctx = Arc::new(FlowContext::new(
-            cm,
-            Arc::clone(&mempool),
-            addr_mgr,
-            hub,
-        ));
+        let ctx = Arc::new(FlowContext::new(cm, Arc::clone(&mempool), addr_mgr, hub));
 
         let sender: SocketAddr = "127.0.0.3:16111".parse().unwrap();
         let router = V5FlowRouter::new(ctx, sender);
@@ -172,12 +167,7 @@ mod tests {
         let mempool = Arc::new(RwLock::new(Mempool::new(500_000, 1)));
         let addr_mgr = Arc::new(AddressManager::new(db, 64));
         let hub = Arc::new(Hub::new(16));
-        let ctx = Arc::new(FlowContext::new(
-            cm,
-            mempool,
-            Arc::clone(&addr_mgr),
-            hub,
-        ));
+        let ctx = Arc::new(FlowContext::new(cm, mempool, Arc::clone(&addr_mgr), hub));
 
         let peer: SocketAddr = "127.0.0.4:16111".parse().unwrap();
         let router = V5FlowRouter::new(Arc::clone(&ctx), peer);
@@ -191,7 +181,12 @@ mod tests {
         };
 
         for _ in 0..5 {
-            assert!(router.handle_message(legacy_chunk.clone()).unwrap().is_empty());
+            assert!(
+                router
+                    .handle_message(legacy_chunk.clone())
+                    .unwrap()
+                    .is_empty()
+            );
         }
         assert_eq!(ctx.peer_scorer.score(peer), 0);
         assert!(!addr_mgr.is_banned(peer.ip()).unwrap());
@@ -269,8 +264,7 @@ mod tests {
 
         // Measure exact framed wire sizes (full PQ block vs compact block).
         let mut full_wire = Vec::new();
-        jio_p2p::core::write_frame(&mut full_wire, &P2pMessage::Block(full_block.clone()))
-            .unwrap();
+        jio_p2p::core::write_frame(&mut full_wire, &P2pMessage::Block(full_block.clone())).unwrap();
         let mut compact_wire = Vec::new();
         jio_p2p::core::write_frame(
             &mut compact_wire,
@@ -306,7 +300,10 @@ mod tests {
             .collect();
         let missing = reconstruct_compact_block(&compact, partial_pool.clone()).unwrap_err();
         assert_eq!(missing, vec![3, 8]); // +1 for prefilled coinbase at index 0
-        let fetched = vec![full_block.transactions[3].clone(), full_block.transactions[8].clone()];
+        let fetched = vec![
+            full_block.transactions[3].clone(),
+            full_block.transactions[8].clone(),
+        ];
         match reconstruct_compact_block_with_txns(&compact, partial_pool, &missing, &fetched) {
             CompactReconstruction::Complete(blk) => assert_eq!(*blk, full_block),
             other => panic!("expected Complete reconstruction, got {other:?}"),
@@ -320,7 +317,8 @@ mod tests {
         );
         colliding_compact.short_ids[0] = dup_sid;
         colliding_compact.short_ids[1] = dup_sid;
-        let colliding_missing = reconstruct_compact_block(&colliding_compact, full_pool).unwrap_err();
+        let colliding_missing =
+            reconstruct_compact_block(&colliding_compact, full_pool).unwrap_err();
         assert_eq!(colliding_missing, vec![1, 2]);
     }
 
@@ -417,7 +415,12 @@ mod tests {
         let params = Params::from(NetworkId::new(NetworkType::Devnet));
         let genesis = params.genesis.hash;
         let engine = Arc::new(ConsensusEngine::new(params, MemoryStore::default()).unwrap());
-        let genesis_tx_count = engine.get_block(genesis).unwrap().unwrap().transactions.len();
+        let genesis_tx_count = engine
+            .get_block(genesis)
+            .unwrap()
+            .unwrap()
+            .transactions
+            .len();
         assert!(genesis_tx_count >= 1);
         let cm = Arc::new(ConsensusManager::new(engine, None, None));
         let mempool = Arc::new(RwLock::new(Mempool::new(500_000, 1)));
@@ -583,11 +586,11 @@ mod tests {
 
     #[test]
     fn hub_broadcast_encodes_once_into_arc_bytes() {
-        use std::sync::Arc;
         use jio_hashes::Hash;
         use jio_p2p::common::ProtocolVersion;
         use jio_p2p::core::hub::HubFrame;
         use jio_p2p::core::peer::Peer;
+        use std::sync::Arc;
 
         let hub = Hub::new(16);
         let p1: SocketAddr = "127.0.0.30:16111".parse().unwrap();

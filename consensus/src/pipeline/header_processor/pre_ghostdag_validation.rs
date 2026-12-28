@@ -9,7 +9,10 @@ use jio_consensus_core::header::Header;
 use crate::errors::ConsensusError;
 
 /// Validates header version, timestamp, and parent count bounds prior to GHOSTDAG ordering.
-pub fn validate_header_pre_ghostdag(header: &Header, params: &Params) -> Result<(), ConsensusError> {
+pub fn validate_header_pre_ghostdag(
+    header: &Header,
+    params: &Params,
+) -> Result<(), ConsensusError> {
     if header.version != BLOCK_VERSION {
         return Err(ConsensusCoreError::UnsupportedVersion(header.version).into());
     }

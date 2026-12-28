@@ -509,7 +509,10 @@ impl KeyValueStore for DiskStore {
     fn prefix_scan(&self, prefix: &[u8]) -> Result<DbEntries, DbError> {
         let guard = self.entries.read().map_err(|_| DbError::LockPoisoned)?;
         let out = guard
-            .range::<[u8], _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+            .range::<[u8], _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
             .take_while(|(k, _)| k.starts_with(prefix))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
@@ -638,8 +641,14 @@ mod tests {
         {
             let recovered = DiskStore::open(&dir).unwrap();
             assert_eq!(recovered.get(b"base").unwrap(), None);
-            assert_eq!(recovered.get(b"b1").unwrap().as_deref(), Some(b"1".as_slice()));
-            assert_eq!(recovered.get(b"b2").unwrap().as_deref(), Some(b"2".as_slice()));
+            assert_eq!(
+                recovered.get(b"b1").unwrap().as_deref(),
+                Some(b"1".as_slice())
+            );
+            assert_eq!(
+                recovered.get(b"b2").unwrap().as_deref(),
+                Some(b"2".as_slice())
+            );
             assert_eq!(recovered.get(b"c1").unwrap(), None);
             assert_eq!(recovered.get(b"c2").unwrap(), None);
             recovered.put(b"after", b"ok").unwrap();
@@ -697,15 +706,21 @@ mod tests {
         encode_record(&mut legacy, OP_PUT, b"old", b"val").unwrap();
         encode_record(&mut legacy, OP_PUT, b"tmp", b"gone").unwrap();
         encode_record(&mut legacy, OP_DELETE, b"tmp", &[]).unwrap();
-        let batch_frame = encode_batch_frame(&[BatchOp::Put(b"new".to_vec(), b"ok".to_vec())])
-            .unwrap();
+        let batch_frame =
+            encode_batch_frame(&[BatchOp::Put(b"new".to_vec(), b"ok".to_vec())]).unwrap();
         legacy.extend_from_slice(&batch_frame);
         fs::write(dir.join(WAL_FILE), &legacy).unwrap();
 
         let store = DiskStore::open(&dir).unwrap();
-        assert_eq!(store.get(b"old").unwrap().as_deref(), Some(b"val".as_slice()));
+        assert_eq!(
+            store.get(b"old").unwrap().as_deref(),
+            Some(b"val".as_slice())
+        );
         assert_eq!(store.get(b"tmp").unwrap(), None);
-        assert_eq!(store.get(b"new").unwrap().as_deref(), Some(b"ok".as_slice()));
+        assert_eq!(
+            store.get(b"new").unwrap().as_deref(),
+            Some(b"ok".as_slice())
+        );
         drop(store);
 
         // Snapshot files must strictly reject OP_BATCH frames.

@@ -40,7 +40,11 @@ impl fmt::Display for MempoolError {
             }
             Self::InsufficientFeeRate => f.write_str("transaction fee rate below relay minimum"),
             Self::DoubleSpend(op) => {
-                write!(f, "mempool double-spend on outpoint {}:{}", op.transaction_id, op.index)
+                write!(
+                    f,
+                    "mempool double-spend on outpoint {}:{}",
+                    op.transaction_id, op.index
+                )
             }
             Self::MempoolFull => f.write_str("mempool capacity limit reached"),
             Self::Tx(err) => write!(f, "transaction error: {err}"),

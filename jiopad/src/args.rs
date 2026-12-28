@@ -42,7 +42,10 @@ impl Default for Args {
             utxoindex: true,
             in_memory: false,
             appdir: PathBuf::from(".jiopad"),
-            rpc_listen: SocketAddr::from(([127, 0, 0, 1], default_wrpc_json_port(network.network_type))),
+            rpc_listen: SocketAddr::from((
+                [127, 0, 0, 1],
+                default_wrpc_json_port(network.network_type),
+            )),
             p2p_listen: SocketAddr::from(([127, 0, 0, 1], network.default_p2p_port())),
             grpc_listen: SocketAddr::from(([127, 0, 0, 1], network.default_rpc_port())),
             health_listen: None,
@@ -270,9 +273,21 @@ mod tests {
         ];
         for &(argv, p2p, grpc, wrpc_json) in cases {
             let args = Args::parse_from(argv.iter().copied()).unwrap();
-            assert_eq!(args.p2p_listen, SocketAddr::from(([127, 0, 0, 1], p2p)), "{argv:?}");
-            assert_eq!(args.grpc_listen, SocketAddr::from(([127, 0, 0, 1], grpc)), "{argv:?}");
-            assert_eq!(args.rpc_listen, SocketAddr::from(([127, 0, 0, 1], wrpc_json)), "{argv:?}");
+            assert_eq!(
+                args.p2p_listen,
+                SocketAddr::from(([127, 0, 0, 1], p2p)),
+                "{argv:?}"
+            );
+            assert_eq!(
+                args.grpc_listen,
+                SocketAddr::from(([127, 0, 0, 1], grpc)),
+                "{argv:?}"
+            );
+            assert_eq!(
+                args.rpc_listen,
+                SocketAddr::from(([127, 0, 0, 1], wrpc_json)),
+                "{argv:?}"
+            );
             assert_eq!(args.health_listen, None, "{argv:?}");
         }
 
@@ -289,9 +304,18 @@ mod tests {
             "0.0.0.0:27113",
         ])
         .unwrap();
-        assert_eq!(overridden.p2p_listen, SocketAddr::from(([0, 0, 0, 0], 29211)));
-        assert_eq!(overridden.grpc_listen, SocketAddr::from(([0, 0, 0, 0], 29210)));
-        assert_eq!(overridden.rpc_listen, SocketAddr::from(([0, 0, 0, 0], 29810)));
+        assert_eq!(
+            overridden.p2p_listen,
+            SocketAddr::from(([0, 0, 0, 0], 29211))
+        );
+        assert_eq!(
+            overridden.grpc_listen,
+            SocketAddr::from(([0, 0, 0, 0], 29210))
+        );
+        assert_eq!(
+            overridden.rpc_listen,
+            SocketAddr::from(([0, 0, 0, 0], 29810))
+        );
         assert_eq!(
             overridden.health_listen,
             Some(SocketAddr::from(([0, 0, 0, 0], 27113)))
@@ -302,11 +326,18 @@ mod tests {
     fn mining_address_flags_validate_and_reject_invalid_values() {
         assert_eq!(Args::parse_from(["jiopad"]).unwrap().mining_address, None);
 
-        let long_flag = Args::parse_from(["jiopad", "--mining-address", "jiotest:qpexample"]).unwrap();
-        assert_eq!(long_flag.mining_address.as_deref(), Some("jiotest:qpexample"));
+        let long_flag =
+            Args::parse_from(["jiopad", "--mining-address", "jiotest:qpexample"]).unwrap();
+        assert_eq!(
+            long_flag.mining_address.as_deref(),
+            Some("jiotest:qpexample")
+        );
 
         let alias_flag = Args::parse_from(["jiopad", "--miningaddr", "jiotest:qpalias"]).unwrap();
-        assert_eq!(alias_flag.mining_address.as_deref(), Some("jiotest:qpalias"));
+        assert_eq!(
+            alias_flag.mining_address.as_deref(),
+            Some("jiotest:qpalias")
+        );
 
         let max_len = "a".repeat(MAX_MINING_ADDRESS_LEN);
         let at_limit = Args::parse_from(["jiopad", "--mining-address", &max_len]).unwrap();
@@ -327,4 +358,3 @@ mod tests {
         }
     }
 }
-

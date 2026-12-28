@@ -24,10 +24,10 @@ use jio_consensus_core::{
     header::Header,
     tx::{Transaction, TransactionOutpoint, UtxoEntry},
 };
-use jio_quhash::quhash384::hash_element;
-use jio_quhash::{Digest384, QuHash384, QuHash384Opening};
 use jio_consensus_notify::notification::Notification;
 use jio_core::{CoreError, Service};
+use jio_quhash::quhash384::hash_element;
+use jio_quhash::{Digest384, QuHash384, QuHash384Opening};
 
 use crate::consensus::cache_policy_builder::CachePolicyBuilder;
 use crate::consensus::services::ConsensusServices;
@@ -45,9 +45,6 @@ use jio_hashes::Hash;
 use jio_pow::EpochScratchpad;
 
 use crate::errors::ConsensusError;
-use crate::model::stores::{
-    PersistedQuHash384Opening, load_persisted_quhash384_opening, save_persisted_quhash384_opening,
-};
 use crate::model::stores::acceptance_data::DbAcceptanceDataStore;
 use crate::model::stores::block_transactions::DbBlockTransactionsStore;
 use crate::model::stores::ghostdag::{DbGhostdagStore, GhostdagData};
@@ -60,6 +57,9 @@ use crate::model::stores::utxo_diffs::DbUtxoDiffsStore;
 use crate::model::stores::utxo_multisets::DbUtxoMultisetsStore;
 use crate::model::stores::utxo_set::DbUtxoSetStore;
 use crate::model::stores::virtual_state::{DbVirtualStateStore, VirtualState};
+use crate::model::stores::{
+    PersistedQuHash384Opening, load_persisted_quhash384_opening, save_persisted_quhash384_opening,
+};
 use crate::pipeline::header_processor::post_pow_validation::validate_header_pow;
 use crate::pipeline::header_processor::pre_ghostdag_validation::validate_header_pre_ghostdag;
 use crate::pipeline::header_processor::pre_pow_validation::validate_header_pre_pow_with_statuses;
@@ -162,13 +162,15 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
                     }
                     let (_live, restored) = QuHash384::verify(&persisted.digest, persisted.opening)
                         .map_err(|err| {
-                            DbError::Backend(format!("corrupted persisted quhash384 opening: {err}"))
+                            DbError::Backend(format!(
+                                "corrupted persisted quhash384 opening: {err}"
+                            ))
                         })?;
                     let vsp = existing_vs.ghostdag_data.selected_parent;
                     let mut state = VirtualQuHashState::from_seeded(restored);
                     if let Some((vsp_digest, vsp_opening)) = persisted.vsp_checkpoint {
-                        let (_vsp_live, restored_vsp) =
-                            QuHash384::verify(&vsp_digest, vsp_opening).map_err(|err| {
+                        let (_vsp_live, restored_vsp) = QuHash384::verify(&vsp_digest, vsp_opening)
+                            .map_err(|err| {
                                 DbError::Backend(format!(
                                     "corrupted persisted quhash384 vsp checkpoint: {err}"
                                 ))
@@ -300,10 +302,10 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
         let next_daa = vs.daa_score.saturating_add(1);
         let pop = jio_consensus_core::utxo::utxo_view::populate_tx_from_view(&*self.utxo_set, tx)
             .map_err(|e| {
-                ConsensusError::Virtual(
-                    crate::pipeline::virtual_processor::errors::VirtualProcessorError::Utxo(e),
-                )
-            })?;
+            ConsensusError::Virtual(
+                crate::pipeline::virtual_processor::errors::VirtualProcessorError::Utxo(e),
+            )
+        })?;
         crate::processes::transaction_validator::tx_validation_not_utxo_related::validate_tx_not_utxo_related(
             tx,
             next_daa,
@@ -341,7 +343,10 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
     /// Safely prunes up to `max_to_prune` finalized `block_txs` bodies strictly below the
     /// active pruning point while keeping headers, GHOSTDAG, reachability, active tips,
     /// `pruning_point`, `genesis`, and the live UTXO set intact.
-    pub fn prune_finalized_block_bodies(&self, max_to_prune: usize) -> Result<usize, ConsensusError> {
+    pub fn prune_finalized_block_bodies(
+        &self,
+        max_to_prune: usize,
+    ) -> Result<usize, ConsensusError> {
         if max_to_prune == 0 {
             return Ok(0);
         }
@@ -363,10 +368,7 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
             .map_err(|_| DbError::LockPoisoned)?;
         let (digest, opening) = {
             let guard = self.quhash.read().map_err(|_| DbError::LockPoisoned)?;
-            (
-                guard.virtual_state.commitment(),
-                guard.virtual_state.open(),
-            )
+            (guard.virtual_state.commitment(), guard.virtual_state.open())
         };
         let folded = quhash384_commit32(&digest);
         if let Some(vs) = self.virtual_state.get()?
@@ -636,11 +638,7 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
 
         let active_pruning_point = self.current_pruning_point();
         let virtual_state = VirtualProcessor::new(&self.storage, &self.params, &self.quhash)
-            .process_block_with_pruning_point(
-                block,
-                &ghostdag_data,
-                active_pruning_point,
-            )?;
+            .process_block_with_pruning_point(block, &ghostdag_data, active_pruning_point)?;
         self.pipeline_monitor.inc_virtual();
 
         let virtual_selected_parent = if virtual_state.ghostdag_data.selected_parent == Hash::ZERO {
@@ -791,7 +789,10 @@ impl<S: KeyValueStore + 'static> jio_consensus_core::api::ConsensusApi for Conse
     }
 
     fn get_stats(&self) -> Result<jio_consensus_core::api::ConsensusStats, ConsensusCoreError> {
-        let vs = self.get_virtual_state().map_err(to_core_error)?.unwrap_or_default();
+        let vs = self
+            .get_virtual_state()
+            .map_err(to_core_error)?
+            .unwrap_or_default();
         let tips = self.dag_tips().map_err(to_core_error)?;
         let snap = self.pipeline_monitor.snapshot();
         Ok(jio_consensus_core::api::ConsensusStats {
@@ -809,7 +810,9 @@ impl<S: KeyValueStore + 'static> jio_consensus_core::api::ConsensusApi for Conse
         })
     }
 
-    fn estimate_block_count(&self) -> Result<jio_consensus_core::api::BlockCount, ConsensusCoreError> {
+    fn estimate_block_count(
+        &self,
+    ) -> Result<jio_consensus_core::api::BlockCount, ConsensusCoreError> {
         let snap = self.pipeline_monitor.snapshot();
         Ok(jio_consensus_core::api::BlockCount::new(
             snap.virtual_blocks_processed,
@@ -876,7 +879,11 @@ impl<S: KeyValueStore + 'static> jio_consensus_core::api::ConsensusApi for Conse
     }
 
     fn get_block_parents(&self, hash: Hash) -> Result<Option<Arc<Vec<Hash>>>, ConsensusCoreError> {
-        if !self.headers.has(hash).map_err(|e| to_core_error(e.into()))? {
+        if !self
+            .headers
+            .has(hash)
+            .map_err(|e| to_core_error(e.into()))?
+        {
             return Ok(None);
         }
         let parents = self
@@ -887,7 +894,11 @@ impl<S: KeyValueStore + 'static> jio_consensus_core::api::ConsensusApi for Conse
     }
 
     fn get_block_children(&self, hash: Hash) -> Result<Option<Vec<Hash>>, ConsensusCoreError> {
-        if !self.headers.has(hash).map_err(|e| to_core_error(e.into()))? {
+        if !self
+            .headers
+            .has(hash)
+            .map_err(|e| to_core_error(e.into()))?
+        {
             return Ok(None);
         }
         let children = self

@@ -21,9 +21,9 @@ macro_rules! dispatch_rpc_request {
             RpcRequest::SubmitTransaction(r) => $service
                 .submit_transaction(r)
                 .map(RpcResponse::SubmitTransaction),
-            RpcRequest::GetTransaction(r) => $service
-                .get_transaction(r)
-                .map(RpcResponse::GetTransaction),
+            RpcRequest::GetTransaction(r) => {
+                $service.get_transaction(r).map(RpcResponse::GetTransaction)
+            }
             RpcRequest::GetBalancesByAddresses(r) => $service
                 .get_balances_by_addresses(r)
                 .map(RpcResponse::GetBalancesByAddresses),

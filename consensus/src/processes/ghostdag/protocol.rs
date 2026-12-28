@@ -150,8 +150,7 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
         let mut added_blue_work = BlueWorkType::ZERO;
         for &hash in new_block_data.mergeset_blues.iter() {
             if !hash.is_origin() {
-                added_blue_work =
-                    added_blue_work + calc_work(self.headers_store.get_bits(hash)?);
+                added_blue_work = added_blue_work + calc_work(self.headers_store.get_bits(hash)?);
             }
         }
 

@@ -5,8 +5,6 @@ pub mod storage;
 use blake3::Hasher;
 use borsh::{BorshDeserialize, BorshSerialize};
 use jio_addresses::{Address, Prefix};
-use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, Zeroizing};
 use jio_consensus_core::constants::TX_VERSION;
 use jio_consensus_core::hashing::sighash::{SigHashReusedValues, calc_signature_hash};
 use jio_consensus_core::hashing::sighash_type::SigHashType;
@@ -23,7 +21,9 @@ use jio_wallet_keys::derivation_path::ChildNumber;
 use jio_wallet_keys::privatekey::PrivateKey;
 use jio_wallet_keys::publickey::PublicKey;
 use jio_wallet_keys::types::KeyAlgorithm;
+use subtle::ConstantTimeEq;
 use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Error)]
 pub enum WalletError {
