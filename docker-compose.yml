@@ -1,13 +1,10 @@
-# Multi-node local testnet topology for rusty-jio using unique rusty-jio testnet ports:
+# Single-seed-node testnet topology for rusty-jio using rusty-jio testnet ports:
 #   P2P: 26211 | gRPC: 26210 | wRPC (JSON): 28210
 # Health monitoring uses Kaspa-style wRPC JSON `Ping` / `GetInfo` (no HTTP /health port).
 #
 # NOTE: For production deployments, replace `build:` with an immutable pinned image tag:
 #   image: ghcr.io/x-93/jiopad-node:<git-sha>
 # Do not deploy mutable `:latest` tags in production.
-#
-# A static bridge subnet is used so peer `--connect` flags pass IP:port `SocketAddr` literals
-# (required by `jiopad`'s current CLI parser, which does not resolve hostnames).
 
 x-jiopad-logging: &jiopad-logging
   driver: json-file
@@ -46,92 +43,6 @@ services:
       - "127.0.0.1:28210:28210"
     volumes:
       - seed-1-data:/data
-    networks:
-      testnet:
-        ipv4_address: 172.28.0.11
-
-  seed-2:
-    build:
-      context: .
-      dockerfile: deploy.dockerfile
-    container_name: jiopad-seed-2
-    restart: unless-stopped
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    logging: *jiopad-logging
-    depends_on:
-      seed-1:
-        condition: service_healthy
-    command:
-      - "--testnet"
-      - "--utxoindex"
-      - "--appdir"
-      - "/data"
-      - "--grpc-listen"
-      - "0.0.0.0:26210"
-      - "--p2p-listen"
-      - "0.0.0.0:26211"
-      - "--rpc-listen"
-      - "0.0.0.0:28210"
-      - "--connect"
-      - "172.28.0.11:26211"
-    ports:
-      - "127.0.0.1:26220:26210"
-      - "127.0.0.1:28220:28210"
-    volumes:
-      - seed-2-data:/data
-    networks:
-      testnet:
-        ipv4_address: 172.28.0.12
-
-  node-3:
-    build:
-      context: .
-      dockerfile: deploy.dockerfile
-    container_name: jiopad-node-3
-    restart: unless-stopped
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    logging: *jiopad-logging
-    depends_on:
-      seed-1:
-        condition: service_healthy
-    command:
-      - "--testnet"
-      - "--utxoindex"
-      - "--appdir"
-      - "/data"
-      - "--grpc-listen"
-      - "0.0.0.0:26210"
-      - "--p2p-listen"
-      - "0.0.0.0:26211"
-      - "--rpc-listen"
-      - "0.0.0.0:28210"
-      - "--connect"
-      - "172.28.0.11:26211"
-    ports:
-      - "127.0.0.1:26230:26210"
-      - "127.0.0.1:28230:28210"
-    volumes:
-      - node-3-data:/data
-    networks:
-      testnet:
-        ipv4_address: 172.28.0.13
-
-networks:
-  testnet:
-    driver: bridge
-    ipam:
-      config:
-        - subnet: 172.28.0.0/24
 
 volumes:
   seed-1-data:
-  seed-2-data:
-  node-3-data:
