@@ -28,7 +28,6 @@ services:
     command:
       - "--testnet"
       - "--utxoindex"
-      - "--mine"
       - "--appdir"
       - "/data"
       - "--grpc-listen"
