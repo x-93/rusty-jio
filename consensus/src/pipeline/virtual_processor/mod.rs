@@ -22,7 +22,7 @@ use jio_database::db::KeyValueStore;
 use jio_database::errors::DbError;
 use jio_hashes::{Hash, blake3};
 use jio_quhash::quhash384::hash_element;
-use jio_quhash::{Digest384, QuHash384, QuHash384Error};
+use jio_quhash::{Digest384, QuHash384, QuHash384BatchUndo, QuHash384Error};
 
 use crate::consensus::storage::ConsensusStorage;
 use crate::errors::ConsensusError;
@@ -48,19 +48,31 @@ const VIRTUAL_TAIL_DIFF_KEY: Hash = Hash::ZERO;
 /// BLAKE3 `derive_key` domain separator folding a 48-byte `QuHash384` commitment into 32 bytes.
 const QUHASH384_COMMIT32_DOMAIN: &str = "rusty-jio.quhash384.commit32.v1";
 
-/// Maximum number of selected-parent-chain [`QuHash384`] checkpoints retained in memory.
+/// Maximum number of selected-parent-chain [`QuHash384BatchUndo`] entries retained in memory.
 ///
-/// Reorgs and sibling arrivals within this depth replay from the exact canonical fork-point
-/// queue state without scanning the live UTXO set.
-pub const MAX_QUHASH384_CHECKPOINTS: usize = 64;
+/// Reorgs and sibling arrivals within this depth roll back and replay in `O(|reorg_diff|)`
+/// time and memory with **zero** `QuHash384::clone()` calls.
+pub const MAX_QUHASH384_UNDO_BLOCKS: usize = 64;
 
-/// Live virtual [`QuHash384`] state paired with bounded selected-parent-chain checkpoints.
+/// Single live [`QuHash384`] state paired with bounded `O(|diff|)` undo history.
+///
+/// Replaces `64 × O(|U|)` full-state checkpoint clones:
+/// - `virtual_state` holds `state(vsp_block)` with the active virtual tail diff applied.
+/// - `tail_undo` reverts `virtual_state` back to `state(vsp_block)` in `O(|tail_diff|)`.
+/// - `chain_undos` stores per-block undo records along the active selected-parent chain
+///   (stepping `block -> selected_parent(block)` in `O(|block_diff|)`), bounded by
+///   [`MAX_QUHASH384_UNDO_BLOCKS`].
 #[derive(Debug, Clone)]
 pub struct VirtualQuHashState {
-    /// Active virtual commitment state (`state(virtual_selected_parent)` with tail diff applied).
+    /// Single live `QuHash384` commitment state (`state(vsp_block)` with tail diff applied).
     pub virtual_state: QuHash384,
-    /// Bounded LRU-ordered checkpoints mapping `chain_block_hash -> QuHash384(chain_block)`.
-    checkpoints: VecDeque<(Hash, QuHash384)>,
+    /// Active selected-parent block hash that `tail_undo` rolls back to.
+    pub vsp_block: Hash,
+    /// Undo batch reverting the active virtual mergeset tail diff back to `state(vsp_block)`.
+    tail_undo: QuHash384BatchUndo,
+    /// Bounded FIFO history of `(block_hash, undo_to_selected_parent)` along the active
+    /// selected-parent chain (`back().0 == vsp_block` when non-empty).
+    chain_undos: VecDeque<(Hash, QuHash384BatchUndo)>,
 }
 
 impl Default for VirtualQuHashState {
@@ -74,40 +86,69 @@ impl VirtualQuHashState {
     pub fn new() -> Self {
         Self {
             virtual_state: QuHash384::new(),
-            checkpoints: VecDeque::new(),
+            vsp_block: Hash::ZERO,
+            tail_undo: Vec::new(),
+            chain_undos: VecDeque::new(),
         }
     }
 
-    /// Initializes from a one-time startup-seeded [`QuHash384`] state.
+    /// Initializes from a one-time startup-seeded [`QuHash384`] state (legacy DB without opening).
     pub fn from_seeded(virtual_state: QuHash384) -> Self {
         Self {
             virtual_state,
-            checkpoints: VecDeque::new(),
+            vsp_block: Hash::ZERO,
+            tail_undo: Vec::new(),
+            chain_undos: VecDeque::new(),
         }
     }
 
-    /// Returns a cloned checkpoint for `hash` (or empty genesis state for `Hash::ZERO`/`genesis`).
-    pub fn get_checkpoint(&self, hash: Hash, genesis: Hash) -> Option<QuHash384> {
-        if hash == Hash::ZERO || hash == genesis {
-            return Some(QuHash384::new());
+    /// Initializes from a verified persisted [`QuHash384`] state and its exact `tail_undo`.
+    pub fn from_restored(
+        virtual_state: QuHash384,
+        vsp_block: Hash,
+        tail_undo: QuHash384BatchUndo,
+    ) -> Self {
+        Self {
+            virtual_state,
+            vsp_block,
+            tail_undo,
+            chain_undos: VecDeque::new(),
         }
-        self.checkpoints
-            .iter()
-            .find(|(h, _)| *h == hash)
-            .map(|(_, state)| state.clone())
     }
 
-    /// Inserts or refreshes a checkpoint for `hash`, evicting the oldest entry at capacity.
-    pub fn insert_checkpoint(&mut self, hash: Hash, genesis: Hash, state: QuHash384) {
+    /// Returns the number of retained per-block undo entries (`<= MAX_QUHASH384_UNDO_BLOCKS`).
+    pub fn undo_len(&self) -> usize {
+        self.chain_undos.len()
+    }
+
+    fn can_unwind(&self, old_vsp: Hash, genesis: Hash, removed_steps: &[Hash]) -> bool {
+        let same_origin = (old_vsp == Hash::ZERO || old_vsp == genesis)
+            && (self.vsp_block == Hash::ZERO || self.vsp_block == genesis);
+        if self.vsp_block != old_vsp && !same_origin {
+            return false;
+        }
+        if removed_steps.len() > self.chain_undos.len() {
+            return false;
+        }
+        for (idx, &expected) in removed_steps.iter().enumerate() {
+            let Some(pos) = self.chain_undos.len().checked_sub(idx + 1) else {
+                return false;
+            };
+            if self.chain_undos.get(pos).map(|(h, _)| *h) != Some(expected) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn push_chain_undo(&mut self, hash: Hash, genesis: Hash, undo: QuHash384BatchUndo) {
         if hash == Hash::ZERO || hash == genesis {
             return;
         }
-        if let Some(pos) = self.checkpoints.iter().position(|(h, _)| *h == hash) {
-            self.checkpoints.remove(pos);
-        } else if self.checkpoints.len() >= MAX_QUHASH384_CHECKPOINTS {
-            self.checkpoints.pop_front();
+        if self.chain_undos.len() >= MAX_QUHASH384_UNDO_BLOCKS {
+            self.chain_undos.pop_front();
         }
-        self.checkpoints.push_back((hash, state));
+        self.chain_undos.push_back((hash, undo));
     }
 }
 
@@ -474,14 +515,18 @@ fn cmp_outpoint(a: &TransactionOutpoint, b: &TransactionOutpoint) -> std::cmp::O
         .then_with(|| a.index.cmp(&b.index))
 }
 
-/// Applies `diff` to `qh` in Paper §6.1 deterministic canonical order:
+/// Applies `diff` to `qh` in Paper §6.1 deterministic canonical order, returning a
+/// [`QuHash384BatchUndo`] for strictly `O(|diff|)` zero-hash rollback:
 /// 1. Net removals (skipping identical `(outpoint, entry)` no-op pairs), sorted ascending by
 ///    `(outpoint.transaction_id, outpoint.index)`.
 /// 2. Net additions, sorted ascending by `(outpoint.transaction_id, outpoint.index)`.
-pub fn apply_utxo_diff_to_quhash384(
+///
+/// If an error occurs midway, already-applied entries in this call are rolled back before
+/// returning `Err`.
+pub fn apply_utxo_diff_to_quhash384_with_undo(
     qh: &mut QuHash384,
     diff: &UtxoDiff,
-) -> Result<(), QuHash384Error> {
+) -> Result<QuHash384BatchUndo, QuHash384Error> {
     let mut removals: Vec<(&TransactionOutpoint, &UtxoEntry)> = diff
         .remove
         .iter()
@@ -496,14 +541,60 @@ pub fn apply_utxo_diff_to_quhash384(
     removals.sort_unstable_by(|(a, _), (b, _)| cmp_outpoint(a, b));
     additions.sort_unstable_by(|(a, _), (b, _)| cmp_outpoint(a, b));
 
+    let mut batch_undo = Vec::with_capacity(removals.len().saturating_add(additions.len()));
     for (outpoint, entry) in removals {
         let digest = hash_element(&encode_utxo_for_quhash384(outpoint, entry));
-        qh.remove_digest(&digest)?;
+        match qh.remove_digest_with_undo(&digest) {
+            Ok((_c, undo)) => batch_undo.push(undo),
+            Err(err) => {
+                let _ = qh.rollback_batch(batch_undo);
+                return Err(err);
+            }
+        }
     }
     for (outpoint, entry) in additions {
         let digest = hash_element(&encode_utxo_for_quhash384(outpoint, entry));
-        qh.insert_digest(digest)?;
+        match qh.insert_digest_with_undo(digest) {
+            Ok((_c, undo)) => batch_undo.push(undo),
+            Err(err) => {
+                let _ = qh.rollback_batch(batch_undo);
+                return Err(err);
+            }
+        }
     }
+    Ok(batch_undo)
+}
+
+/// Applies `diff` to `qh` in Paper §6.1 deterministic canonical order (discarding undo data).
+pub fn apply_utxo_diff_to_quhash384(
+    qh: &mut QuHash384,
+    diff: &UtxoDiff,
+) -> Result<(), QuHash384Error> {
+    apply_utxo_diff_to_quhash384_with_undo(qh, diff).map(|_| ())
+}
+
+fn restore_previous_quhash_state(
+    qh: &mut VirtualQuHashState,
+    saved_vsp_block: Hash,
+    genesis: Hash,
+    applied_tail_undo: QuHash384BatchUndo,
+    applied_added: Vec<(Hash, QuHash384BatchUndo)>,
+    removed_diffs: &[(Hash, UtxoDiff)],
+    old_tail_diff: &UtxoDiff,
+) -> Result<(), QuHash384Error> {
+    if !applied_tail_undo.is_empty() {
+        qh.virtual_state.rollback_batch(applied_tail_undo)?;
+    }
+    for (_h, undo) in applied_added.into_iter().rev() {
+        qh.virtual_state.rollback_batch(undo)?;
+    }
+    for (h, diff) in removed_diffs.iter().rev() {
+        let undo = apply_utxo_diff_to_quhash384_with_undo(&mut qh.virtual_state, diff)?;
+        qh.push_chain_undo(*h, genesis, undo);
+    }
+    let tail_undo = apply_utxo_diff_to_quhash384_with_undo(&mut qh.virtual_state, old_tail_diff)?;
+    qh.vsp_block = saved_vsp_block;
+    qh.tail_undo = tail_undo;
     Ok(())
 }
 
@@ -740,34 +831,243 @@ impl<'a, S: KeyValueStore> VirtualProcessor<'a, S> {
             .with_diff(&new_tail_diff)
             .map_err(VirtualProcessorError::from)?;
 
-        // Compute canonical paper-spec QuHash384 commitment from the selected-parent chain
-        // checkpoint (`genesis -> ... -> new_vsp`) plus `new_tail_diff` in Paper §6.1 order
-        // (net removals sorted by outpoint, then net additions sorted by outpoint).
-        // This guarantees identical `QuHash384` queues across arrival orders (`[A, B]` vs `[B, A]`)
-        // and reorgs within `MAX_QUHASH384_CHECKPOINTS`.
-        let (new_vsp_qh, new_checkpoints) =
-            self.compute_chain_quhash384(old_vsp, new_vsp, &chain_delta_diff)?;
         let tail_diff_opt = if new_tail_diff.add.is_empty() && new_tail_diff.remove.is_empty() {
             None
         } else {
             Some(&new_tail_diff)
         };
+        let genesis = self.params.genesis.hash;
+
+        // Compute canonical paper-spec QuHash384 commitment using a single live state +
+        // bounded O(|diff|) `QuHash384BatchUndo` history (zero `QuHash384::clone()` on the hot path).
+        // Guarantees identical `QuHash384` queues across arrival orders (`[A, B]` vs `[B, A]`)
+        // and reorgs within `MAX_QUHASH384_UNDO_BLOCKS`.
+        let (removed_raw, added_raw) =
+            compute_selected_chain_diff(&self.storage.ghostdag, old_vsp, new_vsp)?;
+        let removed_steps: Vec<Hash> = removed_raw
+            .into_iter()
+            .filter(|&h| h != Hash::ZERO && h != genesis)
+            .collect();
+        let added_steps: Vec<Hash> = added_raw
+            .into_iter()
+            .filter(|&h| h != Hash::ZERO && h != genesis)
+            .collect();
+
+        // Pre-load diffs BEFORE mutating the live `QuHash384` state.
+        let mut added_diffs: Vec<(Hash, UtxoDiff)> = Vec::with_capacity(added_steps.len());
+        for &h in &added_steps {
+            let diff = self
+                .storage
+                .utxo_diffs
+                .get(h)?
+                .ok_or(VirtualProcessorError::MissingBlockData(h))?;
+            added_diffs.push((h, diff));
+        }
+
+        let mut qh_guard = self.quhash.write().map_err(|_| DbError::LockPoisoned)?;
+        let can_unwind = qh_guard.can_unwind(old_vsp, genesis, &removed_steps);
+
+        if can_unwind {
+            // Pre-load removed diffs strictly for rollback restoration if `commit_virtual_transition` fails.
+            let mut removed_diffs: Vec<(Hash, UtxoDiff)> = Vec::with_capacity(removed_steps.len());
+            for &h in &removed_steps {
+                let diff = self
+                    .storage
+                    .utxo_diffs
+                    .get(h)?
+                    .ok_or(VirtualProcessorError::MissingBlockData(h))?;
+                removed_diffs.push((h, diff));
+            }
+
+            let saved_vsp_block = qh_guard.vsp_block;
+            let saved_tail_undo = std::mem::take(&mut qh_guard.tail_undo);
+
+            // 1. Roll back active virtual tail diff back to `state(old_vsp)` (O(|tail_diff|), 0 hashes).
+            if let Err(err) = qh_guard.virtual_state.rollback_batch(saved_tail_undo) {
+                return Err(
+                    VirtualProcessorError::Database(DbError::Backend(err.to_string())).into(),
+                );
+            }
+
+            // 2. Pop and roll back `removed_steps` (`old_vsp -> ... -> fork`, O(|removed_diffs|), 0 hashes).
+            let mut popped_count = 0_usize;
+            for &h in &removed_steps {
+                if let Some((popped_hash, undo)) = qh_guard.chain_undos.pop_back() {
+                    if popped_hash != h {
+                        qh_guard.chain_undos.push_back((popped_hash, undo));
+                        let _ = restore_previous_quhash_state(
+                            &mut qh_guard,
+                            saved_vsp_block,
+                            genesis,
+                            Vec::new(),
+                            Vec::new(),
+                            removed_diffs.get(..popped_count).unwrap_or(&[]),
+                            &old_tail_diff,
+                        );
+                        return Err(VirtualProcessorError::Database(DbError::Backend(
+                            "quhash384 undo stack hash mismatch".to_string(),
+                        ))
+                        .into());
+                    }
+                    if let Err(err) = qh_guard.virtual_state.rollback_batch(undo) {
+                        let _ = restore_previous_quhash_state(
+                            &mut qh_guard,
+                            saved_vsp_block,
+                            genesis,
+                            Vec::new(),
+                            Vec::new(),
+                            removed_diffs.get(..popped_count).unwrap_or(&[]),
+                            &old_tail_diff,
+                        );
+                        return Err(
+                            VirtualProcessorError::Database(DbError::Backend(err.to_string()))
+                                .into(),
+                        );
+                    }
+                    popped_count = popped_count.saturating_add(1);
+                }
+            }
+
+            // 3. Apply `added_steps` forward in Paper §6.1 order, recording per-block undo batches.
+            let mut applied_added: Vec<(Hash, QuHash384BatchUndo)> =
+                Vec::with_capacity(added_diffs.len());
+            for (h, diff) in &added_diffs {
+                match apply_utxo_diff_to_quhash384_with_undo(&mut qh_guard.virtual_state, diff) {
+                    Ok(undo) => applied_added.push((*h, undo)),
+                    Err(err) => {
+                        let _ = restore_previous_quhash_state(
+                            &mut qh_guard,
+                            saved_vsp_block,
+                            genesis,
+                            Vec::new(),
+                            applied_added,
+                            &removed_diffs,
+                            &old_tail_diff,
+                        );
+                        return Err(
+                            VirtualProcessorError::Database(DbError::Backend(err.to_string()))
+                                .into(),
+                        );
+                    }
+                }
+            }
+
+            // Snapshot `vsp_checkpoint` opening only when `tail_diff` is non-empty (zero clones).
+            let vsp_checkpoint = if tail_diff_opt.is_some() {
+                Some((
+                    qh_guard.virtual_state.commitment(),
+                    qh_guard.virtual_state.open(),
+                ))
+            } else {
+                None
+            };
+
+            // 4. Apply `new_tail_diff` forward with undo.
+            let applied_tail_undo = match apply_utxo_diff_to_quhash384_with_undo(
+                &mut qh_guard.virtual_state,
+                &new_tail_diff,
+            ) {
+                Ok(undo) => undo,
+                Err(err) => {
+                    let _ = restore_previous_quhash_state(
+                        &mut qh_guard,
+                        saved_vsp_block,
+                        genesis,
+                        Vec::new(),
+                        applied_added,
+                        &removed_diffs,
+                        &old_tail_diff,
+                    );
+                    return Err(
+                        VirtualProcessorError::Database(DbError::Backend(err.to_string())).into(),
+                    );
+                }
+            };
+
+            let next_digest = qh_guard.virtual_state.commitment();
+            let new_commitment = quhash384_commit32(&next_digest);
+            let persisted_opening = PersistedQuHash384Opening {
+                digest: next_digest,
+                opening: qh_guard.virtual_state.open(),
+                vsp_checkpoint,
+            };
+            let next_vs = VirtualState {
+                parents: virtual_parents,
+                daa_score: virtual_daa,
+                bits: virtual_bits,
+                past_median_time: virtual_pmt,
+                ghostdag_data: virtual_gd,
+                utxo_commitment: new_commitment,
+            };
+
+            // 5. Commit all virtual stores atomically in a single `WriteBatch`; on error,
+            //    revert live `QuHash384` cleanly back to the exact prior state.
+            if let Err(db_err) = commit_virtual_transition(
+                self.storage.store.as_ref(),
+                &self.storage.utxo_set,
+                &self.storage.utxo_diffs,
+                &self.storage.utxo_commitments,
+                &self.storage.virtual_state,
+                &VirtualTransition {
+                    net_virtual_diff: &net_virtual_diff,
+                    tail_diff_key: VIRTUAL_TAIL_DIFF_KEY,
+                    tail_diff: tail_diff_opt,
+                    commitment_block: new_vsp,
+                    utxo_commitment: new_commitment,
+                    next_virtual_state: &next_vs,
+                    quhash384_opening: Some(&persisted_opening),
+                },
+            ) {
+                let _ = restore_previous_quhash_state(
+                    &mut qh_guard,
+                    saved_vsp_block,
+                    genesis,
+                    applied_tail_undo,
+                    applied_added,
+                    &removed_diffs,
+                    &old_tail_diff,
+                );
+                return Err(db_err.into());
+            }
+
+            qh_guard.vsp_block = new_vsp;
+            qh_guard.tail_undo = applied_tail_undo;
+            for (h, undo) in applied_added {
+                qh_guard.push_chain_undo(h, genesis, undo);
+            }
+            return Ok(next_vs);
+        }
+
+        // Fallback (legacy DB without opening, post-restart without vsp undo history, or reorg
+        // deeper than MAX_QUHASH384_UNDO_BLOCKS): rebuild canonical sorted `QuHash384` for
+        // `new_vsp` before touching live `qh_guard`.
+        drop(qh_guard);
+        let mut live_map: HashMap<TransactionOutpoint, UtxoEntry> =
+            self.storage.utxo_set.entries()?.into_iter().collect();
+        for op in chain_delta_diff.remove.keys() {
+            live_map.remove(op);
+        }
+        for (op, entry) in &chain_delta_diff.add {
+            live_map.insert(*op, entry.clone());
+        }
+        let mut rebuilt =
+            seed_quhash384_from_entries(live_map.into_iter().collect()).map_err(|err| {
+                VirtualProcessorError::Database(DbError::Backend(err.to_string()))
+            })?;
         let vsp_checkpoint = if tail_diff_opt.is_some() {
-            Some((new_vsp_qh.commitment(), new_vsp_qh.open()))
+            Some((rebuilt.commitment(), rebuilt.open()))
         } else {
             None
         };
-        let mut next_virtual_qh = new_vsp_qh;
-        apply_utxo_diff_to_quhash384(&mut next_virtual_qh, &new_tail_diff)
+        let tail_undo = apply_utxo_diff_to_quhash384_with_undo(&mut rebuilt, &new_tail_diff)
             .map_err(|err| VirtualProcessorError::Database(DbError::Backend(err.to_string())))?;
-        let next_digest = next_virtual_qh.commitment();
+        let next_digest = rebuilt.commitment();
         let new_commitment = quhash384_commit32(&next_digest);
         let persisted_opening = PersistedQuHash384Opening {
             digest: next_digest,
-            opening: next_virtual_qh.open(),
+            opening: rebuilt.open(),
             vsp_checkpoint,
         };
-
         let next_vs = VirtualState {
             parents: virtual_parents,
             daa_score: virtual_daa,
@@ -793,93 +1093,13 @@ impl<'a, S: KeyValueStore> VirtualProcessor<'a, S> {
             },
         )?;
 
-        // Swap live `quhash` and record newly computed chain checkpoints strictly after the
-        // single atomic WriteBatch succeeds.
-        {
-            let mut qh = self.quhash.write().map_err(|_| DbError::LockPoisoned)?;
-            qh.virtual_state = next_virtual_qh;
-            for (h, state) in new_checkpoints {
-                qh.insert_checkpoint(h, self.params.genesis.hash, state);
-            }
-        }
+        let mut qh = self.quhash.write().map_err(|_| DbError::LockPoisoned)?;
+        qh.virtual_state = rebuilt;
+        qh.vsp_block = new_vsp;
+        qh.tail_undo = tail_undo;
+        qh.chain_undos.clear();
 
         Ok(next_vs)
-    }
-
-    /// Computes canonical `QuHash384(new_vsp)` by replaying selected-parent chain diffs from
-    /// the deepest cached checkpoint (up to `MAX_QUHASH384_CHECKPOINTS`), falling back to a
-    /// canonical sorted rebuild of `utxo_set ⊕ chain_delta_diff` only when no checkpoint is
-    /// available (e.g., after a restart or a reorg deeper than `MAX_QUHASH384_CHECKPOINTS`).
-    fn compute_chain_quhash384(
-        &self,
-        old_vsp: Hash,
-        new_vsp: Hash,
-        chain_delta_diff: &UtxoDiff,
-    ) -> Result<(QuHash384, Vec<(Hash, QuHash384)>), VirtualProcessorError> {
-        let genesis = self.params.genesis.hash;
-        if new_vsp == Hash::ZERO || new_vsp == genesis {
-            return Ok((QuHash384::new(), Vec::new()));
-        }
-
-        let (_removed, added) =
-            compute_selected_chain_diff(&self.storage.ghostdag, old_vsp, new_vsp)?;
-        let chain_steps: Vec<Hash> = added
-            .into_iter()
-            .filter(|&h| h != Hash::ZERO && h != genesis)
-            .collect();
-
-        let (start_state, start_idx) = {
-            let guard = self.quhash.read().map_err(|_| DbError::LockPoisoned)?;
-            let mut found: Option<(QuHash384, usize)> = None;
-            for (idx, &step) in chain_steps.iter().enumerate().rev() {
-                if let Some(cp) = guard.get_checkpoint(step, genesis) {
-                    found = Some((cp, idx + 1));
-                    break;
-                }
-            }
-            if let Some(hit) = found {
-                (Some(hit.0), hit.1)
-            } else {
-                let fork = match chain_steps.first() {
-                    Some(&first) => next_selected_parent(&self.storage.ghostdag, first)?,
-                    None => new_vsp,
-                };
-                (guard.get_checkpoint(fork, genesis), 0)
-            }
-        };
-
-        let Some(mut state) = start_state else {
-            // Fallback (post-restart or reorg deeper than MAX_QUHASH384_CHECKPOINTS): rebuild
-            // canonical sorted `QuHash384` for `new_vsp` and cache it for subsequent blocks.
-            let mut live_map: HashMap<TransactionOutpoint, UtxoEntry> =
-                self.storage.utxo_set.entries()?.into_iter().collect();
-            for op in chain_delta_diff.remove.keys() {
-                live_map.remove(op);
-            }
-            for (op, entry) in &chain_delta_diff.add {
-                live_map.insert(*op, entry.clone());
-            }
-            let rebuilt =
-                seed_quhash384_from_entries(live_map.into_iter().collect()).map_err(|err| {
-                    VirtualProcessorError::Database(DbError::Backend(err.to_string()))
-                })?;
-            return Ok((rebuilt.clone(), vec![(new_vsp, rebuilt)]));
-        };
-
-        let mut new_checkpoints = Vec::with_capacity(chain_steps.len().saturating_sub(start_idx));
-        for &h in chain_steps.get(start_idx..).unwrap_or(&[]) {
-            let diff = self
-                .storage
-                .utxo_diffs
-                .get(h)?
-                .ok_or(VirtualProcessorError::MissingBlockData(h))?;
-            apply_utxo_diff_to_quhash384(&mut state, &diff).map_err(|err| {
-                VirtualProcessorError::Database(DbError::Backend(err.to_string()))
-            })?;
-            new_checkpoints.push((h, state.clone()));
-        }
-
-        Ok((state, new_checkpoints))
     }
 
     /// Computes past-median-time deterministically from `tip`'s selected-parent chain.

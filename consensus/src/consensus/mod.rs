@@ -37,8 +37,8 @@ use crate::pipeline::header_processor::processor::HeaderProcessor;
 use crate::pipeline::monitor::PipelineMonitor;
 use crate::pipeline::pruning_processor::processor::PruningProcessor;
 use crate::pipeline::virtual_processor::{
-    VirtualProcessor, VirtualQuHashState, encode_utxo_for_quhash384, quhash384_commit32,
-    seed_quhash384_from_utxo_set,
+    VirtualProcessor, VirtualQuHashState, apply_utxo_diff_to_quhash384_with_undo,
+    encode_utxo_for_quhash384, quhash384_commit32, seed_quhash384_from_utxo_set,
 };
 use jio_database::{DbError, KeyValueStore};
 use jio_hashes::Hash;
@@ -167,20 +167,34 @@ impl<S: KeyValueStore> ConsensusEngine<S> {
                             ))
                         })?;
                     let vsp = existing_vs.ghostdag_data.selected_parent;
-                    let mut state = VirtualQuHashState::from_seeded(restored);
                     if let Some((vsp_digest, vsp_opening)) = persisted.vsp_checkpoint {
-                        let (_vsp_live, restored_vsp) = QuHash384::verify(&vsp_digest, vsp_opening)
+                        let (_vsp_live, mut restored_vsp) = QuHash384::verify(&vsp_digest, vsp_opening)
                             .map_err(|err| {
                                 DbError::Backend(format!(
                                     "corrupted persisted quhash384 vsp checkpoint: {err}"
                                 ))
                             })?;
-                        state.insert_checkpoint(vsp, params.genesis.hash, restored_vsp);
-                    } else if vsp != Hash::ZERO && utxo_diffs.get(Hash::ZERO)?.is_none() {
-                        let cloned = state.virtual_state.clone();
-                        state.insert_checkpoint(vsp, params.genesis.hash, cloned);
+                        let tail_diff = utxo_diffs.get(Hash::ZERO)?.unwrap_or_default();
+                        let tail_undo = apply_utxo_diff_to_quhash384_with_undo(
+                            &mut restored_vsp,
+                            &tail_diff,
+                        )
+                        .map_err(|err| {
+                            DbError::Backend(format!(
+                                "failed to replay persisted tail_diff on restart: {err}"
+                            ))
+                        })?;
+                        if restored_vsp.commitment() != persisted.digest {
+                            return Err(DbError::Backend(
+                                "persisted quhash384 vsp checkpoint + tail_diff mismatch"
+                                    .to_string(),
+                            )
+                            .into());
+                        }
+                        VirtualQuHashState::from_restored(restored_vsp, vsp, tail_undo)
+                    } else {
+                        VirtualQuHashState::from_restored(restored, vsp, Vec::new())
                     }
-                    state
                 }
                 None => VirtualQuHashState::from_seeded(seed_quhash384_from_utxo_set(&utxo_set)?),
             }
