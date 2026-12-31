@@ -19,6 +19,8 @@ services:
       dockerfile: deploy.dockerfile
     container_name: jiopad-seed-1
     restart: unless-stopped
+    cpus: 4
+    mem_limit: 8g
     read_only: true
     cap_drop:
       - ALL
@@ -30,6 +32,8 @@ services:
       - "--utxoindex"
       - "--appdir"
       - "/data"
+      - "--connect"
+      - "82.66.199.146:35882"
       - "--grpc-listen"
       - "0.0.0.0:26210"
       - "--p2p-listen"
