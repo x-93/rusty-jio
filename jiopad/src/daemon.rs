@@ -6,7 +6,6 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const MAX_CONCURRENT_CONNS: usize = 128;
-const MAX_CONCURRENT_HEALTH_CONNS: usize = 16;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_MAX_REQUEST_BYTES: usize = 1024;
@@ -173,36 +172,89 @@ fn health_response(first_line: &str) -> (&'static str, &'static str) {
     }
 }
 
-struct HttpHealthService {
+struct HttpHealthService<S: KeyValueStore + 'static> {
     listen_addr: SocketAddr,
+    grpc_target: SocketAddr,
+    wrpc_server: Arc<WrpcServer>,
+    node: Arc<JiopadNode<S>>,
     shutdown: ShutdownSignal,
     handles: Vec<JoinHandle<()>>,
 }
 
-impl Service for HttpHealthService {
+fn proxy_bidirectional(mut client: TcpStream, target: SocketAddr) {
+    let connect_addr = if target.ip().is_unspecified() {
+        SocketAddr::from(([127, 0, 0, 1], target.port()))
+    } else {
+        target
+    };
+    let Ok(mut upstream) = TcpStream::connect_timeout(&connect_addr, Duration::from_secs(5)) else {
+        return;
+    };
+    let _ = client.set_read_timeout(None);
+    let _ = client.set_write_timeout(None);
+    let _ = upstream.set_read_timeout(None);
+    let _ = upstream.set_write_timeout(None);
+
+    let (Ok(mut client_r), Ok(mut upstream_w)) = (client.try_clone(), upstream.try_clone()) else {
+        return;
+    };
+    let t1 = thread::spawn(move || {
+        let _ = std::io::copy(&mut client_r, &mut upstream_w);
+        let _ = upstream_w.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut upstream, &mut client);
+    let _ = client.shutdown(std::net::Shutdown::Write);
+    let _ = t1.join();
+}
+
+impl<S: KeyValueStore + 'static> Service for HttpHealthService<S> {
     fn name(&self) -> &'static str {
         "http-health"
     }
 
     fn start(&mut self) -> Result<(), CoreError> {
+        let grpc_target = self.grpc_target;
+        let wrpc_server = Arc::clone(&self.wrpc_server);
+        let node = Arc::clone(&self.node);
         let handle = spawn_accept_loop(
             self.name(),
             self.listen_addr,
-            MAX_CONCURRENT_HEALTH_CONNS,
+            MAX_CONCURRENT_CONNS,
             HEALTH_IO_TIMEOUT,
-            Duration::from_millis(50),
+            Duration::from_millis(25),
             self.shutdown.clone(),
-            |mut stream, _| {
-                let first_line = read_http_request_line(&mut stream);
-                let (status, body) = health_response(&first_line);
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
+            move |mut stream, _| {
+                let mut peek_buf = [0u8; 16];
+                let n = stream.peek(&mut peek_buf).unwrap_or(0);
+                let prefix = &peek_buf[..n];
+                if prefix.starts_with(b"PRI ") {
+                    proxy_bidirectional(stream, grpc_target);
+                } else if prefix.starts_with(b"GET ")
+                    || prefix.starts_with(b"HEAD")
+                    || prefix.starts_with(b"POST")
+                    || prefix.starts_with(b"PUT ")
+                    || prefix.starts_with(b"OPTI")
+                {
+                    let first_line = read_http_request_line(&mut stream);
+                    let (status, body) = health_response(&first_line);
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                } else {
+                    let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+                    let _ = wrpc_server.serve_connection(&mut stream, || {
+                        node.rpc_counters.record_request(0);
+                    });
+                }
             },
         )?;
-        log_info(&format!("HTTP health listening on {}", self.listen_addr));
+        log_info(&format!(
+            "HTTP health / RPC multiplexer listening on {}",
+            self.listen_addr
+        ));
         self.handles.push(handle);
         Ok(())
     }
@@ -714,8 +766,12 @@ fn build_core_for_node<S: KeyValueStore + 'static>(
     }));
     bind_rpc(&mut core, args, &node);
     if let Some(listen_addr) = args.health_listen {
+        let rpc: Arc<dyn RpcApi> = Arc::clone(&node.rpc) as Arc<dyn RpcApi>;
         core.bind_service(Box::new(HttpHealthService {
             listen_addr,
+            grpc_target: args.grpc_listen,
+            wrpc_server: Arc::new(WrpcServer::new(rpc, WrpcEncoding::Json)),
+            node: Arc::clone(&node),
             shutdown: shutdown.clone(),
             handles: Vec::new(),
         }));
