@@ -22,6 +22,7 @@ use jio_core::time::unix_now;
 use jio_daemon::{JiopadNode, NodeConfig};
 use jio_database::KeyValueStore;
 use jio_grpc_server::GrpcServer;
+use jio_grpc_server::protowire_server::ProtowireGrpcService;
 use jio_index_core::UtxoIndexApi;
 use jio_notify::scope::Scope;
 use jio_rpc_core::RpcApi;
@@ -290,6 +291,7 @@ impl<S: KeyValueStore + 'static> Service for P2pService<S> {
 
 struct WrpcService<S: KeyValueStore + 'static> {
     listen_addr: SocketAddr,
+    encoding: WrpcEncoding,
     server: Arc<WrpcServer>,
     node: Arc<JiopadNode<S>>,
     shutdown: ShutdownSignal,
@@ -298,7 +300,10 @@ struct WrpcService<S: KeyValueStore + 'static> {
 
 impl<S: KeyValueStore + 'static> Service for WrpcService<S> {
     fn name(&self) -> &'static str {
-        "wrpc-server"
+        match self.encoding {
+            WrpcEncoding::Json => "wrpc-json-server",
+            WrpcEncoding::Borsh => "wrpc-borsh-server",
+        }
     }
 
     fn start(&mut self) -> Result<(), CoreError> {
@@ -312,11 +317,16 @@ impl<S: KeyValueStore + 'static> Service for WrpcService<S> {
             ACCEPT_IDLE_SLEEP,
             self.shutdown.clone(),
             move |mut stream, _| {
-                let _ = srv.serve_one(&mut stream);
-                node.rpc_counters.record_request(0);
+                let _ = srv.serve_connection(&mut stream, || {
+                    node.rpc_counters.record_request(0);
+                });
             },
         )?;
-        log_info(&format!("wRPC (JSON) listening on {}", self.listen_addr));
+        let label = match self.encoding {
+            WrpcEncoding::Json => "JSON",
+            WrpcEncoding::Borsh => "Borsh",
+        };
+        log_info(&format!("wRPC ({label}) listening on {}", self.listen_addr));
         self.handles.push(handle);
         Ok(())
     }
@@ -327,7 +337,69 @@ impl<S: KeyValueStore + 'static> Service for WrpcService<S> {
     }
 }
 
-struct GrpcService<S: KeyValueStore + 'static> {
+struct ProtowireGrpcServerService<S: KeyValueStore + 'static> {
+    listen_addr: SocketAddr,
+    rpc: Arc<dyn RpcApi>,
+    node: Arc<JiopadNode<S>>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl<S: KeyValueStore + 'static> Service for ProtowireGrpcServerService<S> {
+    fn name(&self) -> &'static str {
+        "grpc-server"
+    }
+
+    fn start(&mut self) -> Result<(), CoreError> {
+        let listen_addr = self.listen_addr;
+        let rpc = Arc::clone(&self.rpc);
+        let notifier = Arc::clone(&self.node.notifier);
+        let counters = Arc::clone(&self.node.rpc_counters);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        self.shutdown_tx = Some(shutdown_tx);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| CoreError::ServiceFailed {
+                service: self.name().to_string(),
+                reason: e.to_string(),
+            })?;
+
+        let handle = thread::Builder::new()
+            .name(self.name().to_string())
+            .spawn(move || {
+                let svc = ProtowireGrpcService::new(rpc, Some(notifier))
+                    .with_on_request(Arc::new(move || {
+                        counters.record_request(0);
+                    }));
+                if let Err(err) = rt.block_on(svc.serve_until(listen_addr, shutdown_rx)) {
+                    log_info(&format!("gRPC server error on {listen_addr}: {err}"));
+                }
+            })
+            .map_err(|e| CoreError::ServiceFailed {
+                service: self.name().to_string(),
+                reason: e.to_string(),
+            })?;
+
+        log_info(&format!(
+            "gRPC (protowire.RPC/MessageStream) listening on {listen_addr}"
+        ));
+        self.handles.push(handle);
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), CoreError> {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        join_handles(&mut self.handles);
+        Ok(())
+    }
+}
+
+struct GrpcBorshService<S: KeyValueStore + 'static> {
     listen_addr: SocketAddr,
     server: Arc<GrpcServer>,
     node: Arc<JiopadNode<S>>,
@@ -335,9 +407,9 @@ struct GrpcService<S: KeyValueStore + 'static> {
     handles: Vec<JoinHandle<()>>,
 }
 
-impl<S: KeyValueStore + 'static> Service for GrpcService<S> {
+impl<S: KeyValueStore + 'static> Service for GrpcBorshService<S> {
     fn name(&self) -> &'static str {
-        "grpc-server"
+        "grpc-borsh-server"
     }
 
     fn start(&mut self) -> Result<(), CoreError> {
@@ -355,7 +427,7 @@ impl<S: KeyValueStore + 'static> Service for GrpcService<S> {
                 node.rpc_counters.record_request(0);
             },
         )?;
-        log_info(&format!("gRPC listening on {}", self.listen_addr));
+        log_info(&format!("gRPC (Borsh) listening on {}", self.listen_addr));
         self.handles.push(handle);
         Ok(())
     }
@@ -575,20 +647,40 @@ pub fn bind_rpc<S: KeyValueStore + 'static>(
 ) {
     let rpc: Arc<dyn RpcApi> = Arc::clone(&node.rpc) as Arc<dyn RpcApi>;
     let shutdown = core.shutdown_signal();
-    core.bind_service(Box::new(GrpcService {
+    core.bind_service(Box::new(ProtowireGrpcServerService {
         listen_addr: args.grpc_listen,
-        server: Arc::new(GrpcServer::new(Arc::clone(&rpc))),
+        rpc: Arc::clone(&rpc),
+        node: Arc::clone(node),
+        shutdown_tx: None,
+        handles: Vec::new(),
+    }));
+    if let Some(grpc_borsh_addr) = args.grpc_borsh_listen {
+        core.bind_service(Box::new(GrpcBorshService {
+            listen_addr: grpc_borsh_addr,
+            server: Arc::new(GrpcServer::new(Arc::clone(&rpc))),
+            node: Arc::clone(node),
+            shutdown: shutdown.clone(),
+            handles: Vec::new(),
+        }));
+    }
+    core.bind_service(Box::new(WrpcService {
+        listen_addr: args.rpc_listen,
+        encoding: WrpcEncoding::Json,
+        server: Arc::new(WrpcServer::new(Arc::clone(&rpc), WrpcEncoding::Json)),
         node: Arc::clone(node),
         shutdown: shutdown.clone(),
         handles: Vec::new(),
     }));
-    core.bind_service(Box::new(WrpcService {
-        listen_addr: args.rpc_listen,
-        server: Arc::new(WrpcServer::new(rpc, WrpcEncoding::Json)),
-        node: Arc::clone(node),
-        shutdown,
-        handles: Vec::new(),
-    }));
+    if let Some(borsh_addr) = args.rpc_borsh_listen {
+        core.bind_service(Box::new(WrpcService {
+            listen_addr: borsh_addr,
+            encoding: WrpcEncoding::Borsh,
+            server: Arc::new(WrpcServer::new(rpc, WrpcEncoding::Borsh)),
+            node: Arc::clone(node),
+            shutdown,
+            handles: Vec::new(),
+        }));
+    }
 }
 
 fn build_core_for_node<S: KeyValueStore + 'static>(

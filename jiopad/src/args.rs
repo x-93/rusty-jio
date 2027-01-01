@@ -11,8 +11,10 @@ pub struct Args {
     pub in_memory: bool,
     pub appdir: PathBuf,
     pub rpc_listen: SocketAddr,
+    pub rpc_borsh_listen: Option<SocketAddr>,
     pub p2p_listen: SocketAddr,
     pub grpc_listen: SocketAddr,
+    pub grpc_borsh_listen: Option<SocketAddr>,
     pub health_listen: Option<SocketAddr>,
     pub connect_peers: Vec<SocketAddr>,
     pub mine: bool,
@@ -46,8 +48,10 @@ impl Default for Args {
                 [127, 0, 0, 1],
                 default_wrpc_json_port(network.network_type),
             )),
+            rpc_borsh_listen: None,
             p2p_listen: SocketAddr::from(([127, 0, 0, 1], network.default_p2p_port())),
             grpc_listen: SocketAddr::from(([127, 0, 0, 1], network.default_rpc_port())),
+            grpc_borsh_listen: None,
             health_listen: None,
             connect_peers: Vec::new(),
             mine: false,
@@ -123,13 +127,21 @@ impl Args {
                     let val = it.next().ok_or("missing value for --appdir")?;
                     args.appdir = PathBuf::from(val.as_ref());
                 }
-                "--rpc-listen" | "--rpclisten" => {
+                "--rpc-listen" | "--rpclisten-json" => {
                     let val = it.next().ok_or("missing value for --rpc-listen")?;
                     args.rpc_listen = val
                         .as_ref()
                         .parse()
                         .map_err(|e| format!("invalid --rpc-listen address: {e}"))?;
                     rpc_set = true;
+                }
+                "--rpc-borsh-listen" | "--rpclisten-borsh" => {
+                    let val = it.next().ok_or("missing value for --rpc-borsh-listen")?;
+                    args.rpc_borsh_listen = Some(
+                        val.as_ref()
+                            .parse()
+                            .map_err(|e| format!("invalid --rpc-borsh-listen address: {e}"))?,
+                    );
                 }
                 "--p2p-listen" | "--listen" => {
                     let val = it.next().ok_or("missing value for --p2p-listen")?;
@@ -139,13 +151,21 @@ impl Args {
                         .map_err(|e| format!("invalid --p2p-listen address: {e}"))?;
                     p2p_set = true;
                 }
-                "--grpc-listen" => {
+                "--grpc-listen" | "--rpclisten" => {
                     let val = it.next().ok_or("missing value for --grpc-listen")?;
                     args.grpc_listen = val
                         .as_ref()
                         .parse()
                         .map_err(|e| format!("invalid --grpc-listen address: {e}"))?;
                     grpc_set = true;
+                }
+                "--grpc-borsh-listen" => {
+                    let val = it.next().ok_or("missing value for --grpc-borsh-listen")?;
+                    args.grpc_borsh_listen = Some(
+                        val.as_ref()
+                            .parse()
+                            .map_err(|e| format!("invalid --grpc-borsh-listen address: {e}"))?,
+                    );
                 }
                 "--health-listen" => {
                     let val = it.next().ok_or("missing value for --health-listen")?;
@@ -296,10 +316,12 @@ mod tests {
             "--testnet",
             "--listen",
             "0.0.0.0:29211",
-            "--grpc-listen",
-            "0.0.0.0:29210",
             "--rpclisten",
+            "0.0.0.0:29210",
+            "--rpclisten-json",
             "0.0.0.0:29810",
+            "--rpclisten-borsh",
+            "0.0.0.0:29710",
             "--health-listen",
             "0.0.0.0:27113",
         ])
@@ -315,6 +337,10 @@ mod tests {
         assert_eq!(
             overridden.rpc_listen,
             SocketAddr::from(([0, 0, 0, 0], 29810))
+        );
+        assert_eq!(
+            overridden.rpc_borsh_listen,
+            Some(SocketAddr::from(([0, 0, 0, 0], 29710)))
         );
         assert_eq!(
             overridden.health_listen,

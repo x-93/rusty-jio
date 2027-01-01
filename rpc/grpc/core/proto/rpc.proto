@@ -1,0 +1,8 @@
+syntax = "proto3";
+package protowire;
+
+import "messages.proto";
+
+service RPC {
+  rpc MessageStream(stream JiopadMessage) returns (stream JiopadMessage);
+}

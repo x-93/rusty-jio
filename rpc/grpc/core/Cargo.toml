@@ -12,5 +12,16 @@ workspace = true
 
 [dependencies]
 borsh.workspace = true
+jio-consensus-core.workspace = true
+jio-hashes.workspace = true
+jio-math.workspace = true
 jio-rpc-core.workspace = true
+jio-utils.workspace = true
+prost.workspace = true
 thiserror.workspace = true
+tonic.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+protoc-bin-vendored.workspace = true
+tonic-build.workspace = true

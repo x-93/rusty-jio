@@ -22,17 +22,16 @@ COPY --from=builder /app/target/release/jiopad /usr/local/bin/jiopad
 USER jiopad
 VOLUME ["/data"]
 
-# Unique rusty-jio testnet ports (+10000 offset from Kaspa; no HTTP /health port):
-# 26210 gRPC, 26211 P2P, 28210 wRPC (JSON).
-EXPOSE 26210 26211 28210
+# Kaspa-style testnet ports for RunOnFlux / Docker Compose:
+# 15210 gRPC (protowire.RPC/MessageStream), 15211 P2P, 17210 wRPC (Borsh), 18210 wRPC (JSON), 15212 HTTP /health.
+EXPOSE 15210 15211 17210 18210 15212
 
-# Kaspa-style health check via framed wRPC JSON `Ping` (4-byte LE length + `"Ping"`).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["timeout", "3", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/28210 && printf '\\x06\\x00\\x00\\x00\"Ping\"' >&3 && tr -d '\\0' <&3 | grep -q '\"pong\":true'"]
+    CMD ["timeout", "3", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/15212 && printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
 
-# SECURITY WARNING: The default CMD binds gRPC (26210) and wRPC JSON (28210)
+# SECURITY WARNING: The default CMD binds gRPC (15210) and wRPC (17210/18210)
 # to 0.0.0.0 so container port forwarding and Compose networks work. On public hosts or RunOnFlux,
 # publish these ports strictly as 127.0.0.1:<port>:<port> (or place them behind a TLS + auth
 # reverse proxy) — never expose unauthenticated RPC ports directly to the public internet.
 ENTRYPOINT ["jiopad"]
-CMD ["--testnet", "--utxoindex", "--appdir", "/data", "--grpc-listen", "0.0.0.0:26210", "--p2p-listen", "0.0.0.0:26211", "--rpc-listen", "0.0.0.0:28210"]
+CMD ["--testnet", "--utxoindex", "--appdir", "/data", "--rpclisten", "0.0.0.0:15210", "--listen", "0.0.0.0:15211", "--rpclisten-borsh", "0.0.0.0:17210", "--rpclisten-json", "0.0.0.0:18210", "--health-listen", "0.0.0.0:15212"]

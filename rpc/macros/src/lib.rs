@@ -44,8 +44,8 @@ macro_rules! dispatch_rpc_request {
             RpcRequest::GetTransactionsByAddresses(r) => $service
                 .get_transactions_by_addresses(r)
                 .map(RpcResponse::GetTransactionsByAddresses),
-            RpcRequest::GetMempoolEntries => $service
-                .get_mempool_entries()
+            RpcRequest::GetMempoolEntries(r) => $service
+                .get_mempool_entries(r)
                 .map(RpcResponse::GetMempoolEntries),
             RpcRequest::GetPeerInfo => $service.get_peer_info().map(RpcResponse::GetPeerInfo),
         };

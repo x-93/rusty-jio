@@ -38,6 +38,9 @@ pub trait RpcApi: Send + Sync {
         &self,
         req: GetTransactionsByAddressesRequest,
     ) -> RpcResult<GetTransactionsByAddressesResponse>;
-    fn get_mempool_entries(&self) -> RpcResult<GetMempoolEntriesResponse>;
+    fn get_mempool_entries(
+        &self,
+        req: GetMempoolEntriesRequest,
+    ) -> RpcResult<GetMempoolEntriesResponse>;
     fn get_peer_info(&self) -> RpcResult<GetPeerInfoResponse>;
 }

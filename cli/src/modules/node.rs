@@ -2,7 +2,7 @@ use std::str::FromStr;
 
 use jio_hashes::Hash;
 use jio_rpc_core::RpcApi;
-use jio_rpc_core::model::{GetBlockRequest, GetTransactionRequest};
+use jio_rpc_core::model::{GetBlockRequest, GetMempoolEntriesRequest, GetTransactionRequest};
 
 pub fn handle_node_command(
     cmd: &str,
@@ -48,7 +48,7 @@ pub fn handle_node_command(
             .map_err(|e| e.to_string())
             .and_then(|r| serde_json::to_string_pretty(&r).map_err(|e| e.to_string())),
         "mempool" => client
-            .get_mempool_entries()
+            .get_mempool_entries(GetMempoolEntriesRequest::default())
             .map_err(|e| e.to_string())
             .and_then(|r| serde_json::to_string_pretty(&r).map_err(|e| e.to_string())),
         "peers" => client

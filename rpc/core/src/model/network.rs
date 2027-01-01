@@ -17,10 +17,15 @@ pub struct GetInfoResponse {
     pub network_name: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub struct GetBlockDagInfoResponse {
     pub network_name: String,
+    pub block_count: u64,
+    pub header_count: u64,
     pub tip_hashes: Vec<Hash>,
+    pub difficulty: f64,
+    pub past_median_time: u64,
+    pub virtual_parent_hashes: Vec<Hash>,
     pub virtual_daa_score: u64,
     pub difficulty_bits: u32,
     pub pruning_point_hash: Hash,

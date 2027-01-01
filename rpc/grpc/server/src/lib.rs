@@ -1,4 +1,8 @@
-//! gRPC server dispatching framed requests to [`jio_rpc_core::RpcApi`].
+//! gRPC server implementations:
+//! - [`protowire_server::ProtowireGrpcService`]: real Kaspa-compatible HTTP/2 `protowire.RPC/MessageStream` server.
+//! - [`GrpcServer`]: legacy 4-byte length-prefixed Borsh framed server.
+
+pub mod protowire_server;
 
 use std::io::{Read, Write};
 use std::sync::Arc;

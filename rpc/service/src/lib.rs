@@ -50,6 +50,33 @@ impl<S: KeyValueStore> RpcCoreService<S> {
     pub fn notifier(&self) -> Option<&Arc<NotificationHub>> {
         self.notifier.as_ref()
     }
+
+    fn compute_is_synced(&self) -> bool {
+        if self.connection_manager.peer_count() == 0 {
+            return true;
+        }
+        let Ok(Some(vs)) = self.consensus_manager.engine().get_virtual_state() else {
+            return false;
+        };
+        let tip_hash = vs.ghostdag_data.selected_parent;
+        if tip_hash == jio_consensus_core::blockhash::ORIGIN {
+            return false;
+        }
+        let tip_ts = self
+            .consensus_manager
+            .get_header(tip_hash)
+            .ok()
+            .flatten()
+            .map(|h| h.timestamp)
+            .unwrap_or(vs.past_median_time);
+        unix_now_ms().saturating_sub(tip_ts) <= 600_000
+    }
+}
+
+fn difficulty_from_bits(bits: u32) -> f64 {
+    let exp = (bits >> 24) & 0xff;
+    let mant = (bits & 0x007f_ffff).max(1) as f64;
+    (0x007f_ffff_u32 as f64 / mant) * 256_f64.powi(0x20_i32 - exp as i32)
 }
 
 impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
@@ -68,7 +95,7 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
             mempool_size,
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             is_utxo_indexed: self.utxo_index.is_some(),
-            is_synced: true,
+            is_synced: self.compute_is_synced(),
             network_name: self.consensus_manager.params().network_name(),
         })
     }
@@ -78,19 +105,24 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
             .consensus_manager
             .get_tips()
             .map_err(|e| RpcError::Consensus(e.to_string()))?;
-        let vs = self
-            .consensus_manager
-            .engine()
+        let engine = self.consensus_manager.engine();
+        let vs = engine
             .get_virtual_state()
             .map_err(|e| RpcError::Consensus(e.to_string()))?
             .ok_or_else(|| RpcError::Consensus("missing virtual state".into()))?;
         let params = self.consensus_manager.params();
+        let count = vs.ghostdag_data.blue_score.saturating_add(1);
         Ok(GetBlockDagInfoResponse {
             network_name: params.network_name(),
+            block_count: count,
+            header_count: count,
             tip_hashes: tips,
+            difficulty: difficulty_from_bits(vs.bits),
+            past_median_time: vs.past_median_time,
+            virtual_parent_hashes: vs.parents.clone(),
             virtual_daa_score: vs.daa_score,
             difficulty_bits: vs.bits,
-            pruning_point_hash: params.genesis.hash,
+            pruning_point_hash: engine.current_pruning_point(),
             sink: vs.ghostdag_data.selected_parent,
         })
     }
@@ -222,6 +254,7 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
                     vs.daa_score.saturating_add(mergeset_size),
                 )
             };
+        let pruning_point = self.consensus_manager.engine().current_pruning_point();
         let block = build_block_template(
             &mempool,
             &BlockTemplateRequest {
@@ -231,7 +264,7 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
                 daa_score,
                 blue_work,
                 blue_score,
-                pruning_point: params.genesis.hash,
+                pruning_point,
                 utxo_commitment: vs.utxo_commitment,
                 base_subsidy: self
                     .consensus_manager
@@ -244,7 +277,7 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
         .map_err(|e| RpcError::Mining(e.to_string()))?;
         Ok(GetBlockTemplateResponse {
             block,
-            is_synced: true,
+            is_synced: self.compute_is_synced(),
         })
     }
 
@@ -265,6 +298,8 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
         mempool
             .insert(req.transaction, mass, fee)
             .map_err(|e| RpcError::Mempool(e.to_string()))?;
+        drop(mempool);
+        self.consensus_manager.notify_new_block_template();
         Ok(SubmitTransactionResponse { transaction_id: id })
     }
 
@@ -481,7 +516,15 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
         })
     }
 
-    fn get_mempool_entries(&self) -> RpcResult<GetMempoolEntriesResponse> {
+    fn get_mempool_entries(
+        &self,
+        req: GetMempoolEntriesRequest,
+    ) -> RpcResult<GetMempoolEntriesResponse> {
+        if req.filter_transaction_pool {
+            return Ok(GetMempoolEntriesResponse {
+                entries: Vec::new(),
+            });
+        }
         let mempool = self
             .mempool
             .read()
@@ -493,6 +536,8 @@ impl<S: KeyValueStore> RpcApi for RpcCoreService<S> {
                 transaction_id: id,
                 fee: e.fee,
                 mass: e.mass,
+                transaction: e.tx.clone(),
+                is_orphan: false,
             })
             .collect();
         Ok(GetMempoolEntriesResponse { entries })

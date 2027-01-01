@@ -9,4 +9,10 @@ pub enum Scope {
     VirtualDaaScoreChanged,
     /// Notify on virtual selected chain updates.
     VirtualChainChanged,
+    /// Notify whenever a new block template should be built (tip or mempool change).
+    NewBlockTemplate,
+    /// Notify on sink blue score updates.
+    SinkBlueScoreChanged,
+    /// Notify on UTXO set changes.
+    UtxosChanged,
 }

@@ -72,27 +72,66 @@ impl<S: KeyValueStore> ConsensusManager<S> {
         ConsensusBatch::new(self)
     }
 
+    pub fn notifier(&self) -> Option<&Arc<NotificationHub>> {
+        self.notifier.as_ref()
+    }
+
+    pub fn notify_new_block_template(&self) {
+        if let Some(ref hub) = self.notifier {
+            hub.notify(&Scope::NewBlockTemplate, Notification::NewBlockTemplate);
+        }
+    }
+
     pub fn submit_block(&self, block: &Block) -> Result<Hash, ConsensusError> {
         let hash = self.engine.submit_block(block)?;
+        let mut utxo_change_counts: Option<(usize, usize)> = None;
         if let Some(ref idx) = self.index_processor
             && let Some(diff) = self.engine.get_utxo_diff(hash)?
         {
+            utxo_change_counts = Some((diff.add.len(), diff.remove.len()));
             idx.process_utxo_diff(&diff)?;
         }
+        let accepted_tx_ids: Vec<Hash> = block
+            .transactions
+            .iter()
+            .map(jio_consensus_core::hashing::tx::id)
+            .collect();
         if let Some(ref mempool) = self.mempool
             && let Ok(mut guard) = mempool.write()
         {
-            let confirmed: Vec<Hash> = block
-                .transactions
-                .iter()
-                .map(jio_consensus_core::hashing::tx::id)
-                .collect();
-            guard.remove_transactions(&confirmed);
+            guard.remove_transactions(&accepted_tx_ids);
         }
         if let Some(ref hub) = self.notifier {
-            let note = Notification::BlockAdded { hash };
-            hub.notify(&Scope::BlockAdded, note.clone());
-            hub.notify(&Scope::VirtualDaaScoreChanged, note);
+            hub.notify(&Scope::BlockAdded, Notification::BlockAdded { hash });
+            hub.notify(&Scope::NewBlockTemplate, Notification::NewBlockTemplate);
+            if let Ok(Some(vs)) = self.engine.get_virtual_state() {
+                hub.notify(
+                    &Scope::VirtualDaaScoreChanged,
+                    Notification::VirtualDaaScoreChanged {
+                        virtual_daa_score: vs.daa_score,
+                    },
+                );
+                hub.notify(
+                    &Scope::SinkBlueScoreChanged,
+                    Notification::SinkBlueScoreChanged {
+                        sink_blue_score: vs.ghostdag_data.blue_score,
+                    },
+                );
+            }
+            hub.notify(
+                &Scope::VirtualChainChanged,
+                Notification::VirtualChainChanged {
+                    added_chain_block_hashes: vec![hash],
+                    removed_chain_block_hashes: Vec::new(),
+                    accepted_transaction_ids: accepted_tx_ids,
+                },
+            );
+            if let Some((added, removed)) = utxo_change_counts {
+                hub.notify(
+                    &Scope::UtxosChanged,
+                    Notification::UtxosChanged { added, removed },
+                );
+            }
         }
         Ok(hash)
     }

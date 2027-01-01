@@ -47,11 +47,15 @@ impl Default for ConnectionConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerSummary {
+    pub id: [u8; 16],
     pub addr: SocketAddr,
     pub is_outbound: bool,
     pub connected_at_ms: u64,
     pub user_agent: String,
     pub protocol_version: u32,
+    pub time_offset: i64,
+    pub last_ping_duration: u64,
+    pub is_ibd_peer: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -117,14 +121,21 @@ impl<S: KeyValueStore> ConnectionManager<S> {
                 ));
             }
 
+            let now_ms = unix_now_ms();
+            let id_bytes = derive_peer_id(addr, now_ms);
+
             peers.insert(
                 addr,
                 PeerSummary {
+                    id: id_bytes,
                     addr,
                     is_outbound,
-                    connected_at_ms: unix_now_ms(),
+                    connected_at_ms: now_ms,
                     user_agent: user_agent.into(),
                     protocol_version,
+                    time_offset: 0,
+                    last_ping_duration: 0,
+                    is_ibd_peer: false,
                 },
             );
         }
@@ -218,6 +229,23 @@ impl<S: KeyValueStore> ConnectionManager<S> {
     pub fn peer_count(&self) -> usize {
         self.peers.read().map(|p| p.len()).unwrap_or(0)
     }
+}
+
+fn derive_peer_id(addr: SocketAddr, connected_at_ms: u64) -> [u8; 16] {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    addr.hash(&mut h1);
+    connected_at_ms.hash(&mut h1);
+    let lo = h1.finish();
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    connected_at_ms.hash(&mut h2);
+    addr.hash(&mut h2);
+    lo.hash(&mut h2);
+    let hi = h2.finish();
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&lo.to_le_bytes());
+    out[8..].copy_from_slice(&hi.to_le_bytes());
+    out
 }
 
 #[cfg(test)]

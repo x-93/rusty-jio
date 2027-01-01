@@ -1,4 +1,10 @@
-//! gRPC wire framing and request/response codecs over [`jio_rpc_core`].
+//! gRPC wire framing, `protowire` protobuf definitions, and request/response codecs over [`jio_rpc_core`].
+
+pub mod protowire {
+    tonic::include_proto!("protowire");
+}
+
+pub mod convert;
 
 use std::io::{Read, Write};
 

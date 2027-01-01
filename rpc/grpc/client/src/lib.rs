@@ -208,8 +208,14 @@ impl RpcApi for GrpcClient {
         }
     }
 
-    fn get_mempool_entries(&self) -> RpcResult<GetMempoolEntriesResponse> {
-        match self.call(RpcRequest::GetMempoolEntries).map_err(map_grpc)? {
+    fn get_mempool_entries(
+        &self,
+        req: GetMempoolEntriesRequest,
+    ) -> RpcResult<GetMempoolEntriesResponse> {
+        match self
+            .call(RpcRequest::GetMempoolEntries(req))
+            .map_err(map_grpc)?
+        {
             RpcResponse::GetMempoolEntries(r) => Ok(r),
             RpcResponse::Error(e) => Err(RpcError::Internal(e)),
             _ => Err(RpcError::Internal("unexpected RPC response".into())),

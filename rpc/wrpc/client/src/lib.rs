@@ -247,9 +247,12 @@ impl RpcApi for WrpcClient {
         }
     }
 
-    fn get_mempool_entries(&self) -> RpcResult<GetMempoolEntriesResponse> {
+    fn get_mempool_entries(
+        &self,
+        req: GetMempoolEntriesRequest,
+    ) -> RpcResult<GetMempoolEntriesResponse> {
         match self
-            .call(&RpcRequest::GetMempoolEntries)
+            .call(&RpcRequest::GetMempoolEntries(req))
             .map_err(map_wrpc)?
         {
             RpcResponse::GetMempoolEntries(r) => Ok(r),
@@ -394,7 +397,10 @@ mod tests {
                 entries: Vec::new(),
             })
         }
-        fn get_mempool_entries(&self) -> RpcResult<GetMempoolEntriesResponse> {
+        fn get_mempool_entries(
+            &self,
+            _: GetMempoolEntriesRequest,
+        ) -> RpcResult<GetMempoolEntriesResponse> {
             Ok(GetMempoolEntriesResponse {
                 entries: Vec::new(),
             })

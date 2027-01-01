@@ -590,6 +590,7 @@ impl<S: KeyValueStore> Flow for V5FlowRouter<S> {
                 };
                 match insert_res {
                     Ok(()) => {
+                        self.ctx.consensus_manager.notify_new_block_template();
                         self.ctx.hub.broadcast(
                             &P2pMessage::InvTransactions { ids: vec![id] },
                             Some(self.peer_addr),

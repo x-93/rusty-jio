@@ -117,9 +117,11 @@ Verified against [jiopad/src/args.rs](jiopad/src/args.rs):
 | `--utxoindex` / `--no-utxoindex` | enabled | Enable or disable the UTXO index |
 | `--in-memory` | disabled | Use `MemoryStore` instead of persistent `DiskStore` |
 | `--appdir <PATH>` | `.jiopad` | Data directory for persistent node state (`<appdir>/<network>`) |
-| `--rpc-listen`, `--rpclisten <ADDR>` | network default | wRPC (JSON) listen address (`127.0.0.1:<port>`) |
+| `--rpc-listen`, `--rpclisten-json <ADDR>` | network default | wRPC (JSON) listen address (`127.0.0.1:<port>`) |
+| `--rpc-borsh-listen`, `--rpclisten-borsh <ADDR>` | disabled | Optional wRPC (Borsh) listen address (`127.0.0.1:<port>`) |
 | `--p2p-listen`, `--listen <ADDR>` | network default | P2P listen address (protocol v5/v6, `127.0.0.1:<port>`) |
-| `--grpc-listen <ADDR>` | network default | gRPC listen address (`127.0.0.1:<port>`) |
+| `--grpc-listen`, `--rpclisten <ADDR>` | network default | Kaspa-compatible gRPC (`protowire.RPC/MessageStream`) listen address (`127.0.0.1:<port>`) |
+| `--grpc-borsh-listen <ADDR>` | disabled | Optional legacy Borsh-framed gRPC listen address |
 | `--health-listen <ADDR>` | disabled | Optional HTTP health server (`GET /` or `GET /health` → `200 OK`) |
 | `--connect`, `--addpeer <ADDR>` | none | Dial outbound P2P peer(s) on startup (repeatable) |
 | `--mine` | disabled | Enable built-in CPU miner |
@@ -134,7 +136,7 @@ Default listen ports use a unique `rusty-jio` range (`26xxx`/`28xxx`, zero overl
 | Simnet (`--simnet`) | `26511` | `26510` | `28510` |
 | Devnet (`--devnet`) | `26611` | `26610` | `28610` |
 
-> **Note:** Like Kaspa (`kaspad`), `deploy.dockerfile` and `docker-compose.yml` monitor node liveness via framed wRPC JSON `Ping` / `GetInfo` (4-byte little-endian length prefix + JSON `"Ping"` / `"GetInfo"`) rather than exposing an HTTP `/health` port. `docker-compose.yml` exposes host RPC ports strictly on `127.0.0.1` (`seed-1`: `26210`/`28210`, `seed-2`: `26220`/`28220`, `node-3`: `26230`/`28230`). The `--health-listen` CLI flag remains optional and disabled by default.
+> **Note:** `deploy.dockerfile` and `docker-compose.yml` use the Kaspa-style 5-port layout (`15210` gRPC `protowire.RPC/MessageStream`, `15211` P2P, `17210` wRPC Borsh, `18210` wRPC JSON, `15212` HTTP `/health`) and expose host RPC/health ports strictly on `127.0.0.1`.
 
 ---
 
@@ -144,7 +146,7 @@ External miners and pool/stratum bridges connect to `jiopad` over either **wRPC 
 
 ### Framed wRPC JSON Wire Format
 
-Every TCP request and response uses a **4-byte little-endian `u32` length prefix** followed by UTF-8 JSON (max frame `16 MiB`, one request/response per connection):
+Every TCP request and response uses a **4-byte little-endian `u32` length prefix** followed by UTF-8 JSON (max frame `16 MiB`, persistent connections supported):
 
 ```text
 [len: u32 LE][utf-8 JSON RpcRequest or RpcResponse]

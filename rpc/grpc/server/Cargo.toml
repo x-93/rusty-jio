@@ -11,6 +11,15 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+futures.workspace = true
+jio-consensus-core.workspace = true
+jio-consensus-notify.workspace = true
 jio-grpc-core.workspace = true
+jio-hashes.workspace = true
+jio-notify.workspace = true
 jio-rpc-core.workspace = true
 jio-rpc-macros.workspace = true
+jio-utils.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true

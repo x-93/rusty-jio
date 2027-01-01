@@ -1,6 +1,5 @@
-# Single-seed-node testnet topology for rusty-jio using rusty-jio testnet ports:
-#   P2P: 26211 | gRPC: 26210 | wRPC (JSON): 28210
-# Health monitoring uses Kaspa-style wRPC JSON `Ping` / `GetInfo` (no HTTP /health port).
+# Single-seed-node testnet topology for rusty-jio using Kaspa-style 5-port layout:
+#   gRPC: 15210 | P2P: 15211 | wRPC (Borsh): 17210 | wRPC (JSON): 18210 | HTTP /health: 15212
 #
 # NOTE: For production deployments, replace `build:` with an immutable pinned image tag:
 #   image: ghcr.io/x-93/jiopad-node:<git-sha>
@@ -32,18 +31,22 @@ services:
       - "--utxoindex"
       - "--appdir"
       - "/data"
-      - "--connect"
-      - "82.66.199.146:35882"
-      - "--grpc-listen"
-      - "0.0.0.0:26210"
-      - "--p2p-listen"
-      - "0.0.0.0:26211"
-      - "--rpc-listen"
-      - "0.0.0.0:28210"
+      - "--rpclisten"
+      - "0.0.0.0:15210"
+      - "--listen"
+      - "0.0.0.0:15211"
+      - "--rpclisten-borsh"
+      - "0.0.0.0:17210"
+      - "--rpclisten-json"
+      - "0.0.0.0:18210"
+      - "--health-listen"
+      - "0.0.0.0:15212"
     ports:
-      - "127.0.0.1:26210:26210"
-      - "26211:26211"
-      - "127.0.0.1:28210:28210"
+      - "127.0.0.1:15210:15210"
+      - "15211:15211"
+      - "127.0.0.1:17210:17210"
+      - "127.0.0.1:18210:18210"
+      - "127.0.0.1:15212:15212"
     volumes:
       - seed-1-data:/data
 

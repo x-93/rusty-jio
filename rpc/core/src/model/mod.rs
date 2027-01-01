@@ -36,12 +36,12 @@ pub enum RpcRequest {
     GetFeeEstimate,
     EstimateNetworkHashesPerSecond(EstimateNetworkHashesPerSecondRequest),
     GetTransactionsByAddresses(GetTransactionsByAddressesRequest),
-    GetMempoolEntries,
+    GetMempoolEntries(GetMempoolEntriesRequest),
     GetPeerInfo,
 }
 
 /// Wire-serializable RPC response envelope shared by gRPC and wRPC transports.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub enum RpcResponse {
     Ping(PingResponse),
     GetInfo(GetInfoResponse),
