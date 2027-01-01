@@ -68,11 +68,21 @@ pub fn resolve_mergeset_utxos_with_block_scores<V: UtxoView + ?Sized>(
         let mut accepted = Vec::new();
         for tx in txs {
             if tx.is_coinbase() {
+                let view = ComposedUtxoView::new(base_view, &accumulated_diff);
+                let tx_id = tx.id();
+                let duplicate_outpoint = (0..tx.outputs.len()).any(|idx| {
+                    let op = jio_consensus_core::tx::TransactionOutpoint::new(tx_id, idx as u32);
+                    view.has_utxo(&op)
+                });
+                if duplicate_outpoint {
+                    // Duplicate coinbase outpoint from parallel DAG block: skip.
+                    continue;
+                }
                 let pop = PopulatedTransaction::try_new(tx, Vec::new())
                     .map_err(jio_consensus_core::utxo::utxo_error::UtxoError::from)?;
                 accumulated_diff.add_transaction(&pop, block_daa_score)?;
                 accepted.push(AcceptedTxEntry {
-                    transaction_id: tx.id(),
+                    transaction_id: tx_id,
                     accepted_tx_hash: hashing::tx::hash(tx),
                 });
                 continue;
